@@ -1,0 +1,26 @@
+mod api;
+pub mod config;
+pub mod metrics;
+pub mod runtime;
+pub mod storage;
+pub mod telemetry;
+
+use std::error::Error;
+
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let config = config::AppConfig::from_env()?;
+    let database_path = storage::database_path()?;
+    let _database = storage::connect(database_path).await?;
+    let listener = TcpListener::bind(config.listen_address()).await?;
+    let app = api::router();
+
+    println!(
+        "llm-dashboard listening on http://{}/",
+        listener.local_addr()?
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}

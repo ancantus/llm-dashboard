@@ -1,0 +1,69 @@
+# Local LLM dashboard requirements
+
+## Goal
+
+Build a cross platform HTTP dashboard for managing local `llama-server` configurations and measuring inference performance. Windows is the first development target.
+
+## Users and access
+
+Anyone on the user's Tailscale tailnet can control the dashboard. The recommended deployment binds the app to localhost and uses Tailscale Serve for HTTPS. Tailnet access controls determine who can reach it. The app does not need to configure Tailscale.
+
+## Runtime and presets
+
+- Manage `llama-server` as a child process.
+- Allow multiple named presets. Each preset stores all launch configuration needed for a run, including the executable, model path, launch arguments, environment variables, and API defaults such as context size and GPU layers.
+- Only one preset runs at a time. Starting another preset stops the current process before launching the selected preset.
+- Report launch errors, process exit, and stop status in the UI and API.
+- Provide a stop operation that shuts down the active configuration.
+- Let users create and edit presets through the UI.
+
+## Monitoring and performance history
+
+- Show CPU, memory, GPU, VRAM, and disk activity when the operating system or supported tools expose them.
+- Prioritize Windows support and NVIDIA GPU and VRAM telemetry.
+- Enable and scrape `llama-server`'s Prometheus `/metrics` endpoint at a fixed interval. Store a selected set of metrics that helps compare inference configurations:
+  - Prompt work: `prompt_tokens_total`, `prompt_tokens_cached_total`, and `prompt_seconds_total`.
+  - Generation work: `tokens_predicted_total` and `tokens_predicted_seconds_total`.
+  - Load and throughput: `prompt_tokens_seconds`, `predicted_tokens_seconds`, `requests_processing`, and `requests_deferred`.
+  - Context and scheduling pressure: `n_tokens_max`, `n_decode_total`, `n_busy_slots_per_decode`, `kv_preemptions_total`, and `kv_preempted_tokens_total`.
+  - Speculative decoding counters when speculative decoding is enabled.
+  - Disk prompt cache activity and size when disk prompt caching is configured.
+- Store counter samples and derive interval token rates, prompt and generation time per token, cached prompt share, queue pressure, and KV preemption rates. Store gauges as sampled values.
+- Do not discover and store arbitrary metrics at runtime. If a selected metric is absent in a build, mark that measurement unavailable. `/metrics` does not provide request latency histograms, so do not present a latency measure as if this endpoint supplies one.
+- Associate each sample and inference measurement with the active preset and run. Save an exact preset snapshot at run start so later preset edits do not change historical comparisons.
+- Persist history in a local database for a configurable retention period.
+- Mark metrics as unavailable when the host or runtime does not expose them. Missing telemetry must not appear as zero usage.
+
+## HTTP API and UI
+
+- The UI leads development.
+- Provide a small API for preset, process, and monitoring controls, with the same control scope available in the UI.
+- Provide current status and historical metrics through the API.
+- Do not proxy inference requests through the dashboard in v1.
+
+## Platform scope
+
+- Keep the core server and preset format cross platform.
+- Develop and validate Windows process management and telemetry first.
+- Add platform-specific telemetry behind a common interface so missing platform support does not block runtime control.
+
+## Language choice
+
+Rust is the preferred implementation language for v1.
+
+- The `nvml-wrapper` crate can load NVIDIA's Windows `nvml.dll` at runtime. Rust can call NVML directly without NVIDIA headers or a link step. The NVIDIA driver still supplies the DLL, and the app must search the documented standard and DCH driver locations because Windows does not add the DLL to `PATH`.
+- Rust can build a Windows `.exe` with the MSVC target. A GitHub Actions Windows runner can compile it without an NVIDIA GPU. A normal MSVC release may depend on the Visual C++ runtime, so release packaging must either include that runtime requirement or use and verify static CRT linking.
+- `std::process::Command` covers launching and tracking `llama-server`. Axum can provide the HTTP API. The SQLite crate must be chosen with its Windows native build and runtime dependencies in mind.
+- Rust's compiler, `cargo fmt`, and Clippy provide repeatable checks for formatting, types, and common mistakes. This gives AI assisted changes fast, machine checked feedback and fits the project's agent assisted development workflow.
+
+### Alternatives considered
+
+**Go was rejected for v1.** Go is simpler to package as a single Windows executable, and its standard HTTP and process packages fit the service. NVIDIA's published Go NVML bindings target Linux's `libnvidia-ml.so`. On Windows, Go would need to call `nvidia-smi.exe` and parse its output, or the project would need to add and maintain a Windows NVML adapter. Rust already has an NVML wrapper for dynamic Windows DLL loading, which makes direct telemetry a better fit for this project.
+
+**OCaml was rejected for v1.** OCaml and opam now support native Windows development, but the setup involves more toolchain pieces and the selected dependency tree needs Windows validation. I found no comparable established OCaml NVML wrapper, so the project would need to own a C binding or DLL loading layer as well as validate packaging.
+
+The language choice favors direct NVIDIA telemetry and predictable code checks over Go's simpler standalone packaging. GPU readings still depend on the installed NVIDIA driver and the specific GPU. Unsupported measurements must appear as unavailable.
+
+## Deployment assumption
+
+Use Tailscale Serve in front of a localhost listener and rely on tailnet access controls. Add app-level authentication only if deployment needs extend beyond tailnet access.
