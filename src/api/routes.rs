@@ -10,7 +10,7 @@ use leptos::{prelude::*, tachys::view::RenderHtml};
 use crate::{
     runtime::RuntimeStatus,
     storage::SqlitePool,
-    storage::presets::{self, Preset, PresetInput},
+    storage::presets::{self, ApiDefaults, GpuLayers, Preset, PresetInput, ServerSettings},
 };
 
 pub fn router(pool: SqlitePool) -> Router {
@@ -94,10 +94,9 @@ struct HealthResponse {
 #[component]
 fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
     let preset_rows = presets.iter().map(|preset| {
-        let arguments: Vec<String> = serde_json::from_str(&preset.launch_arguments).unwrap_or_default();
         let environment: Vec<crate::storage::presets::EnvironmentVariable> = serde_json::from_str(&preset.environment_variables).unwrap_or_default();
-        let defaults: crate::storage::presets::ApiDefaults = serde_json::from_str(&preset.api_defaults).unwrap_or(crate::storage::presets::ApiDefaults { host: String::new(), port: 0, context_size: 0, parallelism: 0 });
-        let args_text = arguments.join("\n");
+        let settings: ServerSettings = serde_json::from_str(&preset.server_settings).unwrap_or(ServerSettings { host: "127.0.0.1".into(), port: 9931, context_size: 0, parallelism: -1, threads: None, gpu_layers: GpuLayers::Auto });
+        let defaults: ApiDefaults = serde_json::from_str(&preset.api_defaults).unwrap_or(ApiDefaults { temperature: 0.8, top_p: 0.95, top_k: 40, max_tokens: -1, repeat_penalty: 1.1 });
         let env_text = environment.iter().map(|entry| format!("{}={}", entry.name, entry.value)).collect::<Vec<_>>().join("\n");
         let id = preset.id.clone();
         let preset_json = serde_json::json!({
@@ -105,16 +104,16 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
             "name": preset.name,
             "server_executable": preset.server_executable,
             "model_path": preset.model_path,
-            "launch_arguments": arguments,
+            "server_settings": settings,
             "environment_variables": environment,
             "api_defaults": defaults,
         }).to_string();
         view! {
         <article class="preset-card">
             <div><h3>{preset.name.clone()}</h3><p class="muted">{preset.server_executable.clone()}{" · "}{preset.model_path.clone()}</p>
-                <p class="detail">Arguments: {args_text}</p>
+                <p class="detail">Server: {format!("{}:{} · context {} · parallel {} · threads {} · GPU layers {}", settings.host, settings.port, if settings.context_size == 0 { "model default".to_string() } else { settings.context_size.to_string() }, if settings.parallelism == -1 { "auto".to_string() } else { settings.parallelism.to_string() }, settings.threads.map_or("default".to_string(), |n| n.to_string()), match settings.gpu_layers { GpuLayers::Auto => "auto".to_string(), GpuLayers::All => "all".to_string(), GpuLayers::Count(n) => n.to_string() })}</p>
                 <p class="detail">Environment: {env_text}</p>
-                <p class="detail">API defaults: {format!("{}:{} · context {} · parallel {}", defaults.host, defaults.port, defaults.context_size, defaults.parallelism)}</p>
+                <p class="detail">API defaults: {format!("temperature {} · top-p {} · top-k {} · max tokens {} · repeat penalty {}", defaults.temperature, defaults.top_p, defaults.top_k, if defaults.max_tokens == -1 { "unlimited".to_string() } else { defaults.max_tokens.to_string() }, defaults.repeat_penalty)}</p>
             </div>
             <div class="preset-actions">
                 <button class="secondary" type="button" onclick="editPreset(this)" data-preset=preset_json>Edit</button>
@@ -162,12 +161,26 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                             <label>Name<input name="name" required/></label>
                             <label>llama-server executable<input name="server_executable" required/></label>
                             <label>Model path<input name="model_path" required/></label>
-                            <label>Launch arguments, one per line<textarea name="launch_arguments"></textarea></label>
-                            <label>Environment variables, KEY=VALUE per line<textarea name="environment_variables"></textarea></label>
-                            <label>API host<input name="host" value="127.0.0.1"/></label>
-                            <label>API port<input name="port" type="number" value="8080"/></label>
-                            <label>Context size<input name="context_size" type="number" value="4096"/></label>
-                            <label>Parallel requests<input name="parallelism" type="number" value="1"/></label>
+                            <fieldset><legend>llama-server settings</legend>
+                                <label>Host<input name="host" value="127.0.0.1" required/></label>
+                                <label>Port<input name="port" type="number" min="1" max="65535" value="9931" required/></label>
+                                <label>Context size<input name="context_size" type="number" min="0" value="0" required/><small>0 uses the model default</small></label>
+                                <label>Parallel slots<input name="parallelism" type="number" min="-1" value="-1" required/><small>-1 selects automatic</small></label>
+                                <label>CPU threads<input name="threads" type="number" min="1" placeholder="Use llama.cpp default"/></label>
+                                <label>GPU layers<select name="gpu_layers_mode"><option value="auto">Automatic</option><option value="all">All layers</option><option value="count">Number of layers</option></select></label>
+                                <label id="gpu-layers-count-wrap" hidden>GPU layer count<input name="gpu_layers_count" type="number" min="0" value="0"/></label>
+                            </fieldset>
+                            <fieldset><legend>Environment variables</legend>
+                                <div id="environment-rows"></div>
+                                <button type="button" class="secondary" onclick="addEnvironmentRow()">Add environment variable</button>
+                            </fieldset>
+                            <fieldset><legend>API generation defaults</legend>
+                                <label>Temperature<input name="temperature" type="number" min="0" step="0.01" value="0.8" required/></label>
+                                <label>Top-p<input name="top_p" type="number" min="0" max="1" step="0.01" value="0.95" required/></label>
+                                <label>Top-k<input name="top_k" type="number" min="0" value="40" required/></label>
+                                <label>Maximum tokens<input name="max_tokens" type="number" min="-1" value="-1" required/><small>-1 means no limit</small></label>
+                                <label>Repeat penalty<input name="repeat_penalty" type="number" min="0" step="0.01" value="1.1" required/></label>
+                            </fieldset>
                             <button type="submit">Save preset</button>
                             <button type="button" class="secondary" onclick="closePresetForm()">Cancel</button>
                         </form>
@@ -191,22 +204,48 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                     form.elements.name.value = preset.name;
                     form.elements.server_executable.value = preset.server_executable;
                     form.elements.model_path.value = preset.model_path;
-                    form.elements.launch_arguments.value = preset.launch_arguments.join('\n');
+                    document.getElementById('environment-rows').replaceChildren();
+                    preset.environment_variables.forEach(variable => addEnvironmentRow(variable.name, variable.value));
+                    const settings = preset.server_settings;
+                    form.elements.host.value = settings.host;
+                    form.elements.port.value = settings.port;
+                    form.elements.context_size.value = settings.context_size;
+                    form.elements.parallelism.value = settings.parallelism;
+                    form.elements.threads.value = settings.threads ?? '';
+                    form.elements.gpu_layers_mode.value = settings.gpu_layers.mode;
+                    form.elements.gpu_layers_count.value = settings.gpu_layers.mode === 'count' ? settings.gpu_layers.count : 0;
+                    document.getElementById('gpu-layers-count-wrap').hidden = settings.gpu_layers.mode !== 'count';
                     form.elements.environment_variables.value = preset.environment_variables.map(v => `${v.name}=${v.value}`).join('\n');
-                    form.elements.host.value = preset.api_defaults.host;
-                    form.elements.port.value = preset.api_defaults.port;
-                    form.elements.context_size.value = preset.api_defaults.context_size;
-                    form.elements.parallelism.value = preset.api_defaults.parallelism;
+                    form.elements.temperature.value = preset.api_defaults.temperature;
+                    form.elements.top_p.value = preset.api_defaults.top_p;
+                    form.elements.top_k.value = preset.api_defaults.top_k;
+                    form.elements.max_tokens.value = preset.api_defaults.max_tokens;
+                    form.elements.repeat_penalty.value = preset.api_defaults.repeat_penalty;
                     form.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }
-                function closePresetForm() { const form = document.getElementById('preset-form'); form.hidden = true; form.reset(); }
+                function closePresetForm() { const form = document.getElementById('preset-form'); form.hidden = true; form.reset(); document.getElementById('environment-rows').replaceChildren(); document.getElementById('gpu-layers-count-wrap').hidden = true; }
+                function addEnvironmentRow(name = '', value = '') {
+                    const row = document.createElement('div');
+                    row.className = 'environment-row';
+                    row.innerHTML = '<label>Variable name<input class="env-name" required></label><label>Value<input class="env-value"></label><button type="button" class="danger" aria-label="Remove environment variable">Remove</button>';
+                    row.querySelector('.env-name').value = name;
+                    row.querySelector('.env-value').value = value;
+                    row.querySelector('button').addEventListener('click', () => row.remove());
+                    document.getElementById('environment-rows').append(row);
+                }
+                document.addEventListener('change', event => {
+                    if (event.target.name === 'gpu_layers_mode') document.getElementById('gpu-layers-count-wrap').hidden = event.target.value !== 'count';
+                });
                 async function savePreset(event) {
                     event.preventDefault();
                     const form = event.currentTarget;
                     const data = new FormData(form);
-                    const environment_variables = String(data.get('environment_variables')).split('\n').filter(Boolean).map(line => { const i = line.indexOf('='); return { name: line.slice(0, i), value: line.slice(i + 1) }; });
+                    const environment_variables = [...document.querySelectorAll('#environment-rows .environment-row')].map(row => ({ name: row.querySelector('.env-name').value, value: row.querySelector('.env-value').value }));
                     const id = data.get('id');
-                    const response = await fetch(id ? `/api/presets/${encodeURIComponent(id)}` : '/api/presets', { method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: data.get('name'), server_executable: data.get('server_executable'), model_path: data.get('model_path'), launch_arguments: String(data.get('launch_arguments')).split('\n').filter(Boolean), environment_variables, api_defaults: { host: data.get('host'), port: Number(data.get('port')), context_size: Number(data.get('context_size')), parallelism: Number(data.get('parallelism')) } }) });
+                    const gpuMode = data.get('gpu_layers_mode');
+                    const gpu_layers = gpuMode === 'count' ? { mode: 'count', count: Number(data.get('gpu_layers_count')) } : { mode: gpuMode };
+                    const payload = { name: data.get('name'), server_executable: data.get('server_executable'), model_path: data.get('model_path'), server_settings: { host: data.get('host'), port: Number(data.get('port')), context_size: Number(data.get('context_size')), parallelism: Number(data.get('parallelism')), threads: data.get('threads') ? Number(data.get('threads')) : null, gpu_layers }, environment_variables, api_defaults: { temperature: Number(data.get('temperature')), top_p: Number(data.get('top_p')), top_k: Number(data.get('top_k')), max_tokens: Number(data.get('max_tokens')), repeat_penalty: Number(data.get('repeat_penalty')) } };
+                    const response = await fetch(id ? `/api/presets/${encodeURIComponent(id)}` : '/api/presets', { method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
                     if (response.ok) location.reload(); else alert('Could not save preset. Check that its name is unique and all values are valid.');
                     return false;
                 }
@@ -246,8 +285,13 @@ const STYLES: &str = r#"
     button.danger { padding: 9px 13px; border: 1px solid #68403b; border-radius: 7px; background: #392321; color: #ffc1b8; font: inherit; font-size: 13px; font-weight: 700; }
     .detail { margin: 7px 0 0; color: #9eaaa4; font-size: 12px; overflow-wrap: anywhere; }
     form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+    fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; grid-column: 1 / -1; min-width: 0; padding: 14px; border: 1px solid #303b35; border-radius: 8px; }
+    #environment-rows { display: grid; gap: 8px; grid-column: 1 / -1; }
+    .environment-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; }
+    legend { padding: 0 6px; color: #d6dfda; font-size: 13px; font-weight: 700; }
     label { display: grid; gap: 6px; color: #aebbb4; font-size: 12px; }
-    input, textarea { width: 100%; padding: 9px; border: 1px solid #39443f; border-radius: 6px; background: #101513; color: #edf1ef; font: inherit; }
+    input, textarea, select { width: 100%; padding: 9px; border: 1px solid #39443f; border-radius: 6px; background: #101513; color: #edf1ef; font: inherit; }
+    small { color: #8fa39a; font-size: 11px; }
     textarea { min-height: 70px; }
     form button { align-self: end; }
     @media (max-width: 560px) { .page { width: min(100% - 24px, 1080px); padding-top: 28px; } .panel { padding: 16px; } h1 { font-size: 25px; } }
