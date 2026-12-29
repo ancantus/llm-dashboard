@@ -1,17 +1,27 @@
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, Sqlite, SqlitePool};
 
-#[derive(Clone, Debug, Deserialize, Serialize, FromRow)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Preset {
     pub id: String,
     pub name: String,
     pub server_executable: String,
     pub model_path: String,
-    pub server_settings: String,
-    pub environment_variables: String,
-    pub api_defaults: String,
+    pub server_settings: ServerSettings,
+    pub environment_variables: Vec<EnvironmentVariable>,
+    pub api_defaults: ApiDefaults,
     pub created_at_unix_ms: i64,
     pub updated_at_unix_ms: i64,
+}
+
+#[derive(FromRow)]
+struct PresetRow {
+    id: String,
+    name: String,
+    server_executable: String,
+    model_path: String,
+    created_at_unix_ms: i64,
+    updated_at_unix_ms: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -58,27 +68,35 @@ pub enum GpuLayers {
 }
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Preset>, sqlx::Error> {
-    sqlx::query_as::<_, Preset>("SELECT * FROM presets ORDER BY name COLLATE NOCASE")
+    let rows = sqlx::query_as::<_, PresetRow>("SELECT id, name, server_executable, model_path, created_at_unix_ms, updated_at_unix_ms FROM presets ORDER BY name COLLATE NOCASE")
         .fetch_all(pool)
-        .await
+        .await?;
+    let mut presets = Vec::with_capacity(rows.len());
+    for row in rows {
+        presets.push(load(pool, row).await?);
+    }
+    Ok(presets)
 }
 
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Preset>, sqlx::Error> {
-    sqlx::query_as::<_, Preset>("SELECT * FROM presets WHERE id = ?")
+    let row = sqlx::query_as::<_, PresetRow>("SELECT id, name, server_executable, model_path, created_at_unix_ms, updated_at_unix_ms FROM presets WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
-        .await
+        .await?;
+    match row {
+        Some(row) => load(pool, row).await.map(Some),
+        None => Ok(None),
+    }
 }
 
 pub async fn create(pool: &SqlitePool, input: PresetInput) -> Result<Preset, sqlx::Error> {
-    let id = new_id();
+    let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
-    sqlx::query("INSERT INTO presets (id, name, server_executable, model_path, server_settings, environment_variables, api_defaults, created_at_unix_ms, updated_at_unix_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&input.name).bind(&input.server_executable).bind(&input.model_path)
-        .bind(serde_json::to_string(&input.server_settings).expect("serializing server settings cannot fail"))
-        .bind(serde_json::to_string(&input.environment_variables).expect("serializing strings cannot fail"))
-        .bind(serde_json::to_string(&input.api_defaults).expect("serializing defaults cannot fail"))
-        .bind(now).bind(now).execute(pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO presets (id, name, server_executable, model_path, configuration_json, created_at_unix_ms, updated_at_unix_ms) VALUES (?, ?, ?, ?, '{}', ?, ?)")
+        .bind(&id).bind(&input.name).bind(&input.server_executable).bind(&input.model_path).bind(now).bind(now).execute(&mut *tx).await?;
+    save_settings(&mut tx, &id, &input).await?;
+    tx.commit().await?;
     get(pool, &id)
         .await
         .map(|preset| preset.expect("inserted preset exists"))
@@ -89,16 +107,100 @@ pub async fn update(
     id: &str,
     input: PresetInput,
 ) -> Result<Option<Preset>, sqlx::Error> {
-    let result = sqlx::query("UPDATE presets SET name = ?, server_executable = ?, model_path = ?, server_settings = ?, environment_variables = ?, api_defaults = ?, updated_at_unix_ms = ? WHERE id = ?")
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query("UPDATE presets SET name = ?, server_executable = ?, model_path = ?, updated_at_unix_ms = ? WHERE id = ?")
         .bind(&input.name).bind(&input.server_executable).bind(&input.model_path)
-        .bind(serde_json::to_string(&input.server_settings).expect("serializing server settings cannot fail"))
-        .bind(serde_json::to_string(&input.environment_variables).expect("serializing strings cannot fail"))
-        .bind(serde_json::to_string(&input.api_defaults).expect("serializing defaults cannot fail"))
-        .bind(now_ms()).bind(id).execute(pool).await?;
+        .bind(now_ms()).bind(id).execute(&mut *tx).await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Ok(None);
     }
+    sqlx::query("DELETE FROM preset_environment_variables WHERE preset_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM preset_server_settings WHERE preset_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM preset_api_defaults WHERE preset_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    save_settings(&mut tx, id, &input).await?;
+    tx.commit().await?;
     get(pool, id).await
+}
+
+async fn save_settings(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    id: &str,
+    input: &PresetInput,
+) -> Result<(), sqlx::Error> {
+    let settings = &input.server_settings;
+    let (mode, count) = match settings.gpu_layers {
+        GpuLayers::Auto => ("auto", None),
+        GpuLayers::All => ("all", None),
+        GpuLayers::Count(count) => ("count", Some(count)),
+    };
+    sqlx::query("INSERT INTO preset_server_settings (preset_id, host, port, context_size, parallelism, threads, gpu_layers_mode, gpu_layers_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(id).bind(&settings.host).bind(settings.port).bind(settings.context_size).bind(settings.parallelism).bind(settings.threads).bind(mode).bind(count).execute(&mut **tx).await?;
+    let defaults = &input.api_defaults;
+    sqlx::query("INSERT INTO preset_api_defaults (preset_id, temperature, top_p, top_k, max_tokens, repeat_penalty) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(id).bind(defaults.temperature).bind(defaults.top_p).bind(defaults.top_k).bind(defaults.max_tokens).bind(defaults.repeat_penalty).execute(&mut **tx).await?;
+    for variable in &input.environment_variables {
+        sqlx::query(
+            "INSERT INTO preset_environment_variables (preset_id, name, value) VALUES (?, ?, ?)",
+        )
+        .bind(id)
+        .bind(&variable.name)
+        .bind(&variable.value)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn load(pool: &SqlitePool, row: PresetRow) -> Result<Preset, sqlx::Error> {
+    let settings = sqlx::query_as::<_, (String, i64, i64, i64, Option<i64>, String, Option<i64>)>("SELECT host, port, context_size, parallelism, threads, gpu_layers_mode, gpu_layers_count FROM preset_server_settings WHERE preset_id = ?").bind(&row.id).fetch_optional(pool).await?;
+    let defaults = sqlx::query_as::<_, (f64, f64, i64, i64, f64)>("SELECT temperature, top_p, top_k, max_tokens, repeat_penalty FROM preset_api_defaults WHERE preset_id = ?").bind(&row.id).fetch_optional(pool).await?;
+    let environment_variables = sqlx::query_as::<_, (String, String)>("SELECT name, value FROM preset_environment_variables WHERE preset_id = ? ORDER BY name COLLATE NOCASE").bind(&row.id).fetch_all(pool).await?;
+    let (host, port, context_size, parallelism, threads, mode, count) =
+        settings.unwrap_or(("127.0.0.1".into(), 9931, 0, -1, None, "auto".into(), None));
+    let gpu_layers = match mode.as_str() {
+        "all" => GpuLayers::All,
+        "count" => GpuLayers::Count(count.unwrap_or(0) as u32),
+        _ => GpuLayers::Auto,
+    };
+    let (temperature, top_p, top_k, max_tokens, repeat_penalty) =
+        defaults.unwrap_or((0.8, 0.95, 40, -1, 1.1));
+    Ok(Preset {
+        id: row.id,
+        name: row.name,
+        server_executable: row.server_executable,
+        model_path: row.model_path,
+        server_settings: ServerSettings {
+            host,
+            port: port as u16,
+            context_size: context_size as u32,
+            parallelism: parallelism as i32,
+            threads: threads.map(|n| n as u32),
+            gpu_layers,
+        },
+        api_defaults: ApiDefaults {
+            temperature: temperature as f32,
+            top_p: top_p as f32,
+            top_k: top_k as u32,
+            max_tokens: max_tokens as i32,
+            repeat_penalty: repeat_penalty as f32,
+        },
+        environment_variables: environment_variables
+            .into_iter()
+            .map(|(name, value)| EnvironmentVariable { name, value })
+            .collect(),
+        created_at_unix_ms: row.created_at_unix_ms,
+        updated_at_unix_ms: row.updated_at_unix_ms,
+    })
 }
 
 pub async fn delete(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
@@ -114,14 +216,4 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
-}
-
-fn new_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "preset-{}-{}",
-        now_ms(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
 }
