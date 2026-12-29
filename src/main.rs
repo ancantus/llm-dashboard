@@ -13,9 +13,9 @@ use tokio::net::TcpListener;
 async fn main() -> Result<(), Box<dyn Error>> {
     let config = config::AppConfig::from_env()?;
     let database_path = storage::database_path()?;
-    let _database = storage::connect(database_path).await?;
+    let database = storage::connect(database_path).await?;
     let listener = TcpListener::bind(config.listen_address()).await?;
-    let app = api::router();
+    let app = api::router(database);
 
     println!(
         "llm-dashboard listening on http://{}/",
