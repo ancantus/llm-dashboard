@@ -10,7 +10,7 @@ use leptos::{prelude::*, tachys::view::RenderHtml};
 use crate::{
     runtime::RuntimeStatus,
     storage::SqlitePool,
-    storage::presets::{self, ApiDefaults, GpuLayers, Preset, PresetInput, ServerSettings},
+    storage::presets::{self, GpuLayers, Preset, PresetInput},
 };
 
 pub fn router(pool: SqlitePool) -> Router {
@@ -94,9 +94,9 @@ struct HealthResponse {
 #[component]
 fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
     let preset_rows = presets.iter().map(|preset| {
-        let environment: Vec<crate::storage::presets::EnvironmentVariable> = serde_json::from_str(&preset.environment_variables).unwrap_or_default();
-        let settings: ServerSettings = serde_json::from_str(&preset.server_settings).unwrap_or(ServerSettings { host: "127.0.0.1".into(), port: 9931, context_size: 0, parallelism: -1, threads: None, gpu_layers: GpuLayers::Auto });
-        let defaults: ApiDefaults = serde_json::from_str(&preset.api_defaults).unwrap_or(ApiDefaults { temperature: 0.8, top_p: 0.95, top_k: 40, max_tokens: -1, repeat_penalty: 1.1 });
+        let environment = &preset.environment_variables;
+        let settings = &preset.server_settings;
+        let defaults = &preset.api_defaults;
         let env_text = environment.iter().map(|entry| format!("{}={}", entry.name, entry.value)).collect::<Vec<_>>().join("\n");
         let id = preset.id.clone();
         let preset_json = serde_json::json!({
