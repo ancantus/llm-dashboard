@@ -174,7 +174,7 @@ async fn load(pool: &SqlitePool, row: PresetRow) -> Result<Preset, sqlx::Error> 
         _ => GpuLayers::Auto,
     };
     let (temperature, top_p, top_k, max_tokens, repeat_penalty) =
-        defaults.unwrap_or((0.8, 0.95, 40, -1, 1.1));
+        defaults.unwrap_or((0.8, 0.95, 40, -1, 1.0));
     Ok(Preset {
         id: row.id,
         name: row.name,

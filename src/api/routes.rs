@@ -193,7 +193,7 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
             <div><h3>{preset.name.clone()}</h3><p class="muted">{subtitle}</p>
                 <p class="detail">Server: {format!("{}:{} · context {} · parallel {} · threads {} · GPU layers {}", settings.host, settings.port, if settings.context_size == 0 { "model default".to_string() } else { settings.context_size.to_string() }, if settings.parallelism == -1 { "auto".to_string() } else { settings.parallelism.to_string() }, settings.threads.map_or("default".to_string(), |n| n.to_string()), match settings.gpu_layers { GpuLayers::Auto => "auto".to_string(), GpuLayers::All => "all".to_string(), GpuLayers::Count(n) => n.to_string() })}</p>
                 <p class="detail">Environment: {env_text}</p>
-                <p class="detail">API defaults: {format!("temperature {} · top-p {} · top-k {} · max tokens {} · repeat penalty {}", defaults.temperature, defaults.top_p, defaults.top_k, if defaults.max_tokens == -1 { "unlimited".to_string() } else { defaults.max_tokens.to_string() }, defaults.repeat_penalty)}</p>
+                <p class="detail">Generation defaults: {format!("temperature {} · top-p {} · top-k {} · max tokens {} · repeat penalty {}", defaults.temperature, defaults.top_p, defaults.top_k, if defaults.max_tokens == -1 { "unlimited".to_string() } else { defaults.max_tokens.to_string() }, defaults.repeat_penalty)}</p>
             </div>
             <div class="preset-actions">
                 <button class="primary" type="button" onclick="startPreset(this)" data-id=id.clone() data-name={preset.name.clone()}>Start</button>
@@ -242,7 +242,7 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                         </div>
                         <form id="preset-form" hidden onsubmit="return savePreset(event)">
                             <input name="id" type="hidden"/>
-                            <label>Name<input name="name" required/></label>
+                            <label>{"Name (llama.cpp alias)"}<input name="name" required/><small>{"Sent to llama-server as --alias; API clients use this as the model name"}</small></label>
                             <label>Model<input name="model" placeholder="bartowski/Qwen_Qwen3.5-35B-A3B-GGUF:Q4_K_M" required/><small>Passed to llama.cpp as -hf; downloaded into the cache if missing</small></label>
                             <label>Cache directory<input name="cache_dir" placeholder="llama.cpp model cache directory"/><small>Set as LLAMA_CACHE for llama-server; leave blank to inherit the dashboard environment</small></label>
                             <fieldset><legend>llama-server settings</legend>
@@ -258,12 +258,13 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                                 <div id="environment-rows"></div>
                                 <button type="button" class="secondary" onclick="addEnvironmentRow()">Add environment variable</button>
                             </fieldset>
-                            <fieldset><legend>API generation defaults</legend>
+                            <fieldset><legend>{"API generation defaults (llama.cpp defaults)"}</legend>
+                                <p class="muted" style="grid-column: 1 / -1; margin: 0;">{"Pre-filled with llama.cpp defaults and passed to llama-server as --temp, --top-k, --top-p, and --repeat-penalty. Edit to override; per-request API parameters still take precedence."}</p>
                                 <label>Temperature<input name="temperature" type="number" min="0" step="0.01" value="0.8" required/></label>
                                 <label>Top-p<input name="top_p" type="number" min="0" max="1" step="0.01" value="0.95" required/></label>
                                 <label>Top-k<input name="top_k" type="number" min="0" value="40" required/></label>
-                                <label>Maximum tokens<input name="max_tokens" type="number" min="-1" value="-1" required/><small>-1 means no limit</small></label>
-                                <label>Repeat penalty<input name="repeat_penalty" type="number" min="0" step="0.01" value="1.1" required/></label>
+                                <label>Maximum tokens<input name="max_tokens" type="number" min="-1" value="-1" required/><small>{"-1 means no limit (llama.cpp default)"}</small></label>
+                                <label>Repeat penalty<input name="repeat_penalty" type="number" min="0" step="0.01" value="1" required/><small>{"1.0 disables it (llama.cpp default)"}</small></label>
                             </fieldset>
                             <button type="submit">Save preset</button>
                             <button type="button" class="secondary" onclick="closePresetForm()">Cancel</button>
