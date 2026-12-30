@@ -163,7 +163,6 @@ async fn start_preset(
 
 async fn stop_preset(
     State(state): State<AppState>,
-    Path(_preset_id): Path<String>,
 ) -> Result<Json<RuntimeStatus>, (StatusCode, String)> {
     state
         .runtime_manager
@@ -533,7 +532,7 @@ fn Dashboard(
                             updateRuntimeStatus();
                             const poll = async () => {
                                 const status = await (await fetch('/api/status')).json();
-                                if (status.state === 'running' || status.state === 'starting') {
+                                if (status.state === 'starting') {
                                     setTimeout(poll, 1000);
                                 } else {
                                     button.disabled = false;
@@ -570,7 +569,9 @@ fn Dashboard(
                     } catch (e) {
                         alert('Failed to stop runtime: ' + e);
                     }
-                }"#}</script>
+                }
+                updateRuntimeStatus();
+                setInterval(updateRuntimeStatus, 1000);"#}</script>
             </body>
         </html>
     }
