@@ -1,8 +1,11 @@
+use std::path::PathBuf;
+
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
-    response::Html,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{Html, Response},
     routing::{get, post, put},
 };
 use leptos::{prelude::*, tachys::view::RenderHtml};
@@ -10,7 +13,8 @@ use uuid::Uuid;
 
 use crate::{
     config::AppConfig,
-    runtime::{RuntimeManager, RuntimeStatus},
+    metrics::MetricsResponse,
+    runtime::{OutputLine, RuntimeManager, RuntimeStatus},
     storage::SqlitePool,
     storage::presets::{self, Preset, PresetInput},
 };
@@ -22,22 +26,34 @@ struct AppState {
     llama_host: String,
     llama_port: u16,
     llama_cache_dir: String,
+    log_dir: PathBuf,
 }
 
 impl AppState {
-    fn new(pool: SqlitePool, runtime_manager: RuntimeManager, config: &AppConfig) -> Self {
+    fn new(
+        pool: SqlitePool,
+        runtime_manager: RuntimeManager,
+        config: &AppConfig,
+        log_dir: PathBuf,
+    ) -> Self {
         Self {
             pool,
             runtime_manager,
             llama_host: config.llama_host().to_string(),
             llama_port: config.llama_port(),
             llama_cache_dir: config.llama_cache_dir().to_string(),
+            log_dir,
         }
     }
 }
 
-pub fn router(pool: SqlitePool, runtime_manager: RuntimeManager, config: &AppConfig) -> Router {
-    let state = AppState::new(pool, runtime_manager, config);
+pub fn router(
+    pool: SqlitePool,
+    runtime_manager: RuntimeManager,
+    config: &AppConfig,
+    log_dir: PathBuf,
+) -> Router {
+    let state = AppState::new(pool, runtime_manager, config, log_dir);
     Router::new()
         .route("/api/health", get(health))
         .route("/", get(index))
@@ -50,6 +66,9 @@ pub fn router(pool: SqlitePool, runtime_manager: RuntimeManager, config: &AppCon
         .route("/api/presets/stop", post(stop_preset))
         .route("/api/presets/{id}/status", get(preset_status))
         .route("/api/status", get(status))
+        .route("/api/metrics", get(metrics))
+        .route("/api/metrics/export", get(export_metrics))
+        .route("/api/logs", get(logs))
         .with_state(state)
 }
 
@@ -130,6 +149,144 @@ async fn health() -> Json<HealthResponse> {
 
 async fn status(State(state): State<AppState>) -> Json<RuntimeStatus> {
     Json(state.runtime_manager.get_status().await)
+}
+
+#[derive(serde::Deserialize)]
+struct MetricsQuery {
+    limit: Option<usize>,
+    run_id: Option<String>,
+}
+
+/// Returns the most recent metric samples from the daily binary logs,
+/// oldest first. `limit` defaults to 100 and is capped at 1000.
+/// An empty `run_id` is ignored.
+async fn metrics(
+    State(state): State<AppState>,
+    Query(query): Query<MetricsQuery>,
+) -> Json<MetricsResponse> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let run_id = query.run_id.as_deref().filter(|id| !id.is_empty());
+    Json(crate::metrics::read_recent_samples(
+        &state.log_dir,
+        limit,
+        run_id,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct LogsQuery {
+    after: Option<u64>,
+}
+
+/// Returns model stdout and stderr lines newer than the `after`
+/// sequence number, oldest first. Sequence numbers start at one and
+/// increase per line. The retained buffer holds the most recent 1000
+/// lines, so a client that falls behind receives every retained line
+/// rather than an error.
+async fn logs(
+    State(state): State<AppState>,
+    Query(query): Query<LogsQuery>,
+) -> Json<Vec<OutputLine>> {
+    Json(
+        state
+            .runtime_manager
+            .output_after(query.after.unwrap_or(0))
+            .await,
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct ExportQuery {
+    from: Option<String>,
+    to: Option<String>,
+    format: Option<String>,
+    run_id: Option<String>,
+}
+
+fn parse_export_bound(
+    raw: Option<&str>,
+    end_of_day_if_date_only: bool,
+    label: &str,
+) -> Result<Option<i64>, (StatusCode, String)> {
+    let Some(raw) = raw.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(bound_ms) = crate::metrics::parse_timestamp_param(raw) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid {label} timestamp: {raw:?}"),
+        ));
+    };
+    let adjustment = if end_of_day_if_date_only && crate::metrics::is_date_only_param(raw) {
+        86_399_999
+    } else {
+        0
+    };
+    Ok(Some(bound_ms + adjustment))
+}
+
+/// Downloads every retained sample in an inclusive UTC time range as
+/// CSV or JSON. Bounds accept unix milliseconds, a date, or a date
+/// time such as `2026-12-30T10:44` or `2026-12-30T10:44:16Z`. A date
+/// only `to` bound covers that whole UTC day. Omitted bounds are open.
+async fn export_metrics(
+    State(state): State<AppState>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response<Body>, (StatusCode, String)> {
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
+    if format != "csv" && format != "json" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "format must be csv or json".to_string(),
+        ));
+    }
+    let from_ms = parse_export_bound(query.from.as_deref(), false, "from")?;
+    let to_ms = parse_export_bound(query.to.as_deref(), true, "to")?;
+    if let (Some(from), Some(to)) = (from_ms, to_ms)
+        && to < from
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "to must not be before from".to_string(),
+        ));
+    }
+    let run_id = query.run_id.as_deref().filter(|id| !id.is_empty());
+    let samples = crate::metrics::read_range_samples(&state.log_dir, from_ms, to_ms, run_id);
+
+    let (content, extension) = if format == "json" {
+        let response = MetricsResponse {
+            metrics: crate::metrics::SELECTED_METRICS.to_vec(),
+            samples,
+        };
+        let content = serde_json::to_string(&response)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        (content, "json")
+    } else {
+        (crate::metrics::export_samples_csv(&samples), "csv")
+    };
+    let from_label = from_ms.map_or_else(|| "all".to_string(), crate::metrics::date_string_ms);
+    let to_label = to_ms.map_or_else(|| "all".to_string(), crate::metrics::date_string_ms);
+    let filename = format!("llama-metrics-{from_label}-{to_label}.{extension}");
+    let mut response = Response::new(Body::from(content));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(if extension == "json" {
+            "application/json"
+        } else {
+            "text/csv; charset=utf-8"
+        }),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
 }
 
 async fn start_preset(
@@ -341,6 +498,18 @@ fn Dashboard(
                     <section class="panel">
                         <div class="section-heading">
                             <div>
+                                <p class="eyebrow">MODEL OUTPUT</p>
+                                <h2>stdout and stderr</h2>
+                            </div>
+                            <span class="muted" style="margin: 0;">Live tail, last 1000 lines. Scroll up to pause auto scroll.</span>
+                        </div>
+                        <div class="log-view" id="output-log">
+                            <div class="empty-state" id="output-empty" style="margin: 0;">No model output yet. Start a preset.</div>
+                        </div>
+                    </section>
+                    <section class="panel">
+                        <div class="section-heading">
+                            <div>
                                 <p class="eyebrow">PRESETS</p>
                                 <h2>Saved configurations</h2>
                             </div>
@@ -369,11 +538,31 @@ fn Dashboard(
                     <section class="panel">
                         <div class="section-heading">
                             <div>
-                                <p class="eyebrow">RECENT RUNS</p>
-                                <h2>Inference history</h2>
+                                <p class="eyebrow">METRICS</p>
+                                <h2>Recent samples</h2>
                             </div>
+                            <span id="metrics-updated" class="muted" style="margin: 0;"></span>
                         </div>
-                        <div class="empty-state">Run a preset to see metrics and host activity here.</div>
+                        <p class="muted" style="margin-top: 10px;">Scraped from llama-server <code>/metrics</code> while a preset runs. Samples are appended to a daily binary log under <code>logs/</code> beside the executable and deleted after seven days. Model stdout and stderr go to the daily model log in the same folder.</p>
+                        <div class="table-wrap">
+                            <table class="metrics-table" id="metrics-table" hidden>
+                                <thead id="metrics-head"></thead>
+                                <tbody id="metrics-body"></tbody>
+                            </table>
+                        </div>
+                        <div class="empty-state" id="metrics-empty">No metrics samples yet. Start a preset to record samples here.</div>
+                        <form method="GET" action="/api/metrics/export" class="export-form">
+                            <label>From (UTC)<input type="datetime-local" name="from" required/></label>
+                            <label>To (UTC)<input type="datetime-local" name="to" required/></label>
+                            <label>Format
+                                <select name="format">
+                                    <option value="csv" selected>CSV for Excel</option>
+                                    <option value="json">JSON</option>
+                                </select>
+                            </label>
+                            <button type="submit" class="secondary">Download samples</button>
+                        </form>
+                        <p class="muted">Export downloads every retained sample inside the range. Missing metrics export as empty CSV fields or JSON null values.</p>
                     </section>
                 </main>
                 <script>{catalogs_js}</script>
@@ -570,8 +759,98 @@ fn Dashboard(
                         alert('Failed to stop runtime: ' + e);
                     }
                 }
+                let lastMetricsSignature = '';
+                async function loadMetrics() {
+                    try {
+                        const response = await fetch('/api/metrics?limit=100');
+                        if (!response.ok) return;
+                        const data = await response.json();
+                        const signature = JSON.stringify(data);
+                        if (signature === lastMetricsSignature) return;
+                        lastMetricsSignature = signature;
+                        const table = document.getElementById('metrics-table');
+                        const head = document.getElementById('metrics-head');
+                        const body = document.getElementById('metrics-body');
+                        const empty = document.getElementById('metrics-empty');
+                        const updated = document.getElementById('metrics-updated');
+                        if (!table || !head || !body || !empty) return;
+                        head.replaceChildren();
+                        body.replaceChildren();
+                        const headRow = document.createElement('tr');
+                        ['timestamp', 'run_id', 'preset_name', ...data.metrics].forEach(name => {
+                            const cell = document.createElement('th');
+                            cell.textContent = name;
+                            headRow.append(cell);
+                        });
+                        head.append(headRow);
+                        [...data.samples].reverse().forEach(sample => {
+                            const row = document.createElement('tr');
+                            const cells = [sample.timestamp, sample.run_id, sample.preset_name, ...sample.values.map(value => value === null || value === undefined ? '' : String(value))];
+                            cells.forEach(text => {
+                                const cell = document.createElement('td');
+                                cell.textContent = text;
+                                row.append(cell);
+                            });
+                            body.append(row);
+                        });
+                        const hasSamples = data.samples.length > 0;
+                        table.hidden = !hasSamples;
+                        empty.hidden = hasSamples;
+                        if (updated) updated.textContent = hasSamples ? `Last sampled ${data.samples[data.samples.length - 1].timestamp}` : '';
+                    } catch (e) {
+                        console.error('Failed to fetch metrics:', e);
+                    }
+                }
+                let lastOutputSeq = 0;
+                let outputStarted = false;
+                let stickToBottom = true;
+                const outputLogEl = document.getElementById('output-log');
+                if (outputLogEl) {
+                    outputLogEl.addEventListener('scroll', () => {
+                        stickToBottom = outputLogEl.scrollHeight - outputLogEl.scrollTop - outputLogEl.clientHeight < 48;
+                    });
+                }
+                async function loadOutput() {
+                    const view = document.getElementById('output-log');
+                    if (!view) return;
+                    try {
+                        const response = await fetch(`/api/logs?after=${lastOutputSeq}`);
+                        if (!response.ok) return;
+                        const lines = await response.json();
+                        if (!lines.length) return;
+                        if (!outputStarted) {
+                            outputStarted = true;
+                            document.getElementById('output-empty')?.remove();
+                        }
+                        for (const line of lines) {
+                            const row = document.createElement('div');
+                            row.className = line.stream === 'stderr' ? 'log-line stderr' : 'log-line';
+                            const stamp = document.createElement('span');
+                            stamp.className = 'log-ts';
+                            stamp.textContent = line.timestamp;
+                            row.append(stamp, document.createTextNode(` ${line.text}`));
+                            view.append(row);
+                            lastOutputSeq = line.seq;
+                        }
+                        while (view.children.length > 1000) view.firstChild?.remove();
+                        if (stickToBottom) view.scrollTop = view.scrollHeight;
+                    } catch (e) {
+                        console.error('Failed to fetch model output:', e);
+                    }
+                }
+                const exportFrom = document.querySelector('input[name="from"]');
+                const exportTo = document.querySelector('input[name="to"]');
+                if (exportFrom && exportTo && !exportFrom.value && !exportTo.value) {
+                    const now = Date.now();
+                    exportTo.value = new Date(now).toISOString().slice(0, 16);
+                    exportFrom.value = new Date(now - 86400000).toISOString().slice(0, 16);
+                }
                 updateRuntimeStatus();
-                setInterval(updateRuntimeStatus, 1000);"#}</script>
+                setInterval(updateRuntimeStatus, 1000);
+                loadMetrics();
+                setInterval(loadMetrics, 5000);
+                loadOutput();
+                setInterval(loadOutput, 1000);"#}</script>
             </body>
         </html>
     }
@@ -596,6 +875,15 @@ const STYLES: &str = r#"
     button.secondary { border: 1px solid #39443f; background: #202724; color: #d6dfda; }
     button:disabled { opacity: .45; }
     .empty-state { margin-top: 20px; padding: 20px; border: 1px dashed #34413a; border-radius: 8px; color: #9eaaa4; font-size: 14px; }
+    .table-wrap { margin-top: 18px; overflow-x: auto; }
+    .metrics-table { width: 100%; border-collapse: collapse; font-size: 12px; color: #c0cbc5; }
+    .metrics-table th, .metrics-table td { padding: 7px 9px; border-bottom: 1px solid #26302b; text-align: left; white-space: nowrap; }
+    .metrics-table th { color: #8fa39a; font-weight: 700; }
+    .log-view { margin-top: 18px; height: 320px; overflow-y: auto; padding: 14px; border: 1px solid #26302b; border-radius: 8px; background: #0d100f; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; }
+    .log-line { white-space: pre-wrap; overflow-wrap: anywhere; color: #c0cbc5; }
+    .log-line.stderr { color: #ffc1b8; }
+    .log-ts { color: #5f6f68; }
+    .export-form { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; }
     .preset-list { display: grid; gap: 12px; margin-top: 18px; }
     .preset-card { display: flex; justify-content: space-between; gap: 16px; padding: 16px; border: 1px solid #303b35; border-radius: 8px; }
     .preset-card h3 { margin: 0 0 8px; font-size: 16px; }

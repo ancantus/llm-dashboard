@@ -15,14 +15,20 @@ Run `llm-dashboard --help` for all options. Host-level settings can be passed as
 - `--llama-host` / `LLM_DASHBOARD_LLAMA_HOST` — host `llama serve` binds on (default `0.0.0.0`).
 - `--llama-port` / `LLM_DASHBOARD_LLAMA_PORT` — port `llama serve` listens on (default `11434`).
 - `--llama-cache` / `LLM_DASHBOARD_LLAMA_CACHE` — model cache directory passed to `llama serve` as `LLAMA_CACHE` (default: inherit the dashboard environment).
+- `--metrics-interval` / `LLM_DASHBOARD_METRICS_INTERVAL` — seconds between scrapes of the llama.cpp `/metrics` endpoint while a preset runs (default `60`).
 
 The app serves a starter Leptos dashboard at `/`. Its controls are placeholders. The current API routes are:
 
 - `GET /` renders the dashboard shell.
 - `GET /api/health` reports that the server is responding.
 - `GET /api/status` reports the initial stopped process state.
+- `GET /api/metrics?limit=100&run_id=<id>` returns the most recent samples from the daily metrics logs, oldest first. `limit` defaults to 100 and is capped at 1000. The dashboard shows these samples as a table and refreshes it every five seconds.
+- `GET /api/metrics/export?from=<time>&to=<time>&format=csv|json&run_id=<id>` downloads every retained sample inside the inclusive UTC range. Bounds accept unix milliseconds, a date, or a date time such as `2026-12-30T10:44` or `2026-12-30T10:44:16Z`. A date only `to` bound covers that whole UTC day, and omitted bounds are open. The dashboard metrics panel has range pickers and a download button for this endpoint.
+- `GET /api/logs?after=<seq>` returns buffered model stdout and stderr lines with sequence numbers above `after`, oldest first. The dashboard polls it every second for the live output panel. The buffer keeps the most recent 1000 lines in memory and does not survive a dashboard restart.
 
 The database is created beside the executable as `llm-dashboard.sqlite3`. SQL migrations are embedded in the executable and applied at startup.
+
+While a preset runs, the dashboard passes `--metrics` to `llama serve` if the preset does not already set it, scrapes `/metrics` at the configured interval, and appends samples to a daily binary log in the `logs` directory beside the executable. Each day has a `metrics-<date>.mlog` data file, a `metrics-<date>.idx` checkpoint index used to seek by time instead of scanning the whole file, and a `metrics-<date>.runs` run dictionary. Values are stored as deltas against the previous sample of the same run. Day files older than seven days are deleted. Model stdout and stderr lines are appended to `model-<date>.log` in the same directory, tagged `[stdout]` or `[stderr]`, and still echoed to the dashboard terminal. Timestamps in the logs are UTC.
 
 ## Continuous integration
 
@@ -33,9 +39,9 @@ GitHub Actions runs formatting, tests, Clippy, and release builds on Linux and W
 - `src/api` contains the Leptos page and HTTP routes.
 - `src/config.rs` reads server configuration.
 - `src/runtime` defines process status types.
-- `src/metrics` contains the fixed metric catalog and retention settings.
+- `src/metrics` contains the fixed metric catalog, the `/metrics` scrape loop, the daily binary log writer and reader, and the seven day retention.
 - `src/telemetry` defines host measurement types with explicit availability.
 - `src/storage` opens SQLite and applies migrations.
 - `migrations` contains versioned SQLite migrations.
 
-The process manager, metrics scraper, telemetry providers, preset routes, and dashboard controls are not implemented yet.
+Host telemetry providers are not implemented yet. Metric history has no charts yet. The dashboard shows recent samples as a table while data collection runs.

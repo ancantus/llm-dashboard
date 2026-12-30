@@ -1,10 +1,15 @@
+use crate::metrics;
 use crate::storage::presets::{CliParam, Preset};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -77,10 +82,58 @@ impl RuntimeStatus {
     }
 }
 
+/// How many recent model output lines the dashboard keeps in memory
+/// for the live output panel. The daily model log on disk is the
+/// durable record. The buffer is not restored across restarts.
+const OUTPUT_BUFFER_CAPACITY: usize = 1000;
+
+/// One line of model stdout or stderr, with a sequence number that
+/// increases monotonically for the life of the process. Clients poll
+/// with the last sequence they saw to fetch only new lines.
+#[derive(Clone, Debug, Serialize)]
+pub struct OutputLine {
+    pub seq: u64,
+    pub timestamp: String,
+    pub stream: String,
+    pub text: String,
+}
+
+struct OutputBuffer {
+    lines: VecDeque<OutputLine>,
+    next_seq: u64,
+}
+
+impl OutputBuffer {
+    fn new() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            // Sequence numbers start at 1 so a client polling with
+            // `after=0` receives the first line.
+            next_seq: 1,
+        }
+    }
+
+    fn push(&mut self, stream: &str, text: &str, timestamp_ms: i64) -> OutputLine {
+        let line = OutputLine {
+            seq: self.next_seq,
+            timestamp: metrics::format_timestamp_ms(timestamp_ms),
+            stream: stream.to_string(),
+            text: text.to_string(),
+        };
+        self.next_seq += 1;
+        self.lines.push_back(line.clone());
+        while self.lines.len() > OUTPUT_BUFFER_CAPACITY {
+            self.lines.pop_front();
+        }
+        line
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeManager {
     status: Arc<RwLock<RuntimeStatus>>,
     command_tx: Option<mpsc::UnboundedSender<RuntimeCommand>>,
+    output: Arc<Mutex<OutputBuffer>>,
     #[allow(dead_code)]
     database_url: Option<String>,
     #[allow(dead_code)]
@@ -153,21 +206,27 @@ struct PersistedConfig {
 }
 
 impl RuntimeManager {
-    pub fn new(database_url: Option<String>) -> (Self, mpsc::UnboundedSender<RuntimeCommand>) {
+    pub fn new(
+        database_url: Option<String>,
+        log_dir: PathBuf,
+    ) -> (Self, mpsc::UnboundedSender<RuntimeCommand>) {
         let status = Arc::new(RwLock::new(RuntimeStatus::stopped()));
+        let output = Arc::new(Mutex::new(OutputBuffer::new()));
         let (tx, rx) = mpsc::unbounded_channel();
 
         // Spawn background worker with persistence and monitoring
         let status_clone = status.clone();
         let database_url_clone = database_url.clone();
+        let output_clone = output.clone();
         tokio::spawn(async move {
-            Self::worker(rx, status_clone, database_url_clone).await;
+            Self::worker(rx, status_clone, database_url_clone, log_dir, output_clone).await;
         });
 
         (
             Self {
                 status,
                 command_tx: Some(tx.clone()),
+                output,
                 database_url,
                 monitor_interval: Duration::from_secs(10),
             },
@@ -179,8 +238,12 @@ impl RuntimeManager {
         mut rx: mpsc::UnboundedReceiver<RuntimeCommand>,
         status: Arc<RwLock<RuntimeStatus>>,
         database_url: Option<String>,
+        log_dir: PathBuf,
+        output: Arc<Mutex<OutputBuffer>>,
     ) {
-        let mut process: Option<std::process::Child> = None;
+        let log_writer = Arc::new(Mutex::new(DailyTextLog::new(log_dir)));
+        let mut pumps: Vec<JoinHandle<()>> = Vec::new();
+        let mut process: Option<tokio::process::Child> = None;
         let mut active: Option<PersistedConfig> = None;
         let mut restart_attempts: u32 = 0;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -191,7 +254,16 @@ impl RuntimeManager {
             && let Some(restored) = Self::restore_state(db_url, status.clone()).await
         {
             active = Some(restored.clone());
-            if let Err(e) = begin_start(&status, &mut process, &restored).await {
+            if let Err(e) = begin_start(
+                &status,
+                &mut process,
+                &mut pumps,
+                &log_writer,
+                &output,
+                &restored,
+            )
+            .await
+            {
                 eprintln!("Failed to restore previous run: {e}");
                 set_status(&status, RuntimeStatus::failed(e)).await;
             }
@@ -212,7 +284,16 @@ impl RuntimeManager {
                                 run_id: run_id.clone(),
                                 config: (*config).clone(),
                             };
-                            match begin_start(&status, &mut process, &persisted).await {
+                            match begin_start(
+                                &status,
+                                &mut process,
+                                &mut pumps,
+                                &log_writer,
+                                &output,
+                                &persisted,
+                            )
+                            .await
+                            {
                                 Ok(()) => {
                                     active = Some(persisted.clone());
                                     if let Some(ref db_url) = database_url
@@ -237,7 +318,7 @@ impl RuntimeManager {
                             restart_attempts = 0;
                             active = None;
                             set_status(&status, RuntimeStatus::stopping()).await;
-                            shutdown(&mut process).await;
+                            shutdown(&mut process, &mut pumps).await;
                             if let Some(ref db_url) = database_url
                                 && let Err(e) = Self::clear_persisted_state(db_url).await
                             {
@@ -269,8 +350,15 @@ impl RuntimeManager {
                                 eprintln!(
                                     "llama serve exited (code {exited_code:?}); restarting (attempt {restart_attempts}/3)..."
                                 );
-                                if let Err(e) =
-                                    begin_start(&status, &mut process, &persisted).await
+                                if let Err(e) = begin_start(
+                                    &status,
+                                    &mut process,
+                                    &mut pumps,
+                                    &log_writer,
+                                    &output,
+                                    &persisted,
+                                )
+                                .await
                                 {
                                     set_status(&status, RuntimeStatus::failed(e)).await;
                                 }
@@ -295,7 +383,10 @@ impl RuntimeManager {
                         && let Some(persisted) = &active
                         && llama_healthy(&persisted.config.host, persisted.config.port).await
                     {
-                        let pid = process.as_ref().map(|child| child.id()).unwrap_or(0);
+                        let pid = process
+                            .as_ref()
+                            .and_then(|child| child.id())
+                            .unwrap_or(0);
                         set_status(
                             &status,
                             RuntimeStatus::running(
@@ -419,7 +510,10 @@ async fn set_status(status: &Arc<RwLock<RuntimeStatus>>, new_status: RuntimeStat
 /// the health check passes on a monitoring tick.
 async fn begin_start(
     status: &Arc<RwLock<RuntimeStatus>>,
-    process: &mut Option<std::process::Child>,
+    process: &mut Option<tokio::process::Child>,
+    pumps: &mut Vec<JoinHandle<()>>,
+    log_writer: &Arc<Mutex<DailyTextLog>>,
+    output: &Arc<Mutex<OutputBuffer>>,
     persisted: &PersistedConfig,
 ) -> Result<(), String> {
     set_status(
@@ -428,19 +522,31 @@ async fn begin_start(
     )
     .await;
     if let Some(mut old) = process.take() {
-        let _ = old.kill();
-        let _ = old.wait();
+        let _ = old.kill().await;
+        let _ = old.wait().await;
     }
+    drain_pumps(pumps).await;
     ensure_service(&persisted.config).await?;
-    *process = Some(spawn_model(&persisted.config)?);
+    let (child, child_pumps) = spawn_model(&persisted.config, log_writer.clone(), output.clone())?;
+    *process = Some(child);
+    pumps.extend(child_pumps);
     Ok(())
 }
 
-async fn shutdown(process: &mut Option<std::process::Child>) {
+async fn shutdown(process: &mut Option<tokio::process::Child>, pumps: &mut Vec<JoinHandle<()>>) {
     stop_service().await;
     if let Some(mut child) = process.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    drain_pumps(pumps).await;
+}
+
+/// Waits briefly for output pump tasks to flush after the child exits.
+/// A task that outlives the timeout is detached and ends at pipe EOF.
+async fn drain_pumps(pumps: &mut Vec<JoinHandle<()>>) {
+    for handle in pumps.drain(..) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 }
 
@@ -502,12 +608,18 @@ async fn stop_service() {
     let _ = run_llama_command(&["service".to_string(), "stop".to_string()], "").await;
 }
 
-fn spawn_model(config: &PresetConfig) -> Result<std::process::Child, String> {
-    use std::process::Command;
+fn spawn_model(
+    config: &PresetConfig,
+    log_writer: Arc<Mutex<DailyTextLog>>,
+    output: Arc<Mutex<OutputBuffer>>,
+) -> Result<(tokio::process::Child, Vec<JoinHandle<()>>), String> {
+    use tokio::process::Command;
 
     // `llama` is expected on PATH. The background service owns host/port;
     // this process registers the model and holds its log stream. A missing
-    // model is downloaded by llama.cpp into LLAMA_CACHE.
+    // model is downloaded by llama.cpp into LLAMA_CACHE. Stdout and stderr
+    // are piped to pump tasks that echo them to the dashboard terminal
+    // and append them to the daily model log.
     let mut cmd = Command::new("llama");
     cmd.arg("serve");
     if !config.model.is_empty() {
@@ -516,7 +628,11 @@ fn spawn_model(config: &PresetConfig) -> Result<std::process::Child, String> {
     if !config.alias.is_empty() {
         cmd.arg("--alias").arg(&config.alias);
     }
+    let mut has_metrics_flag = false;
     for param in &config.cli_params {
+        if param.flag == "--metrics" {
+            has_metrics_flag = true;
+        }
         cmd.arg(&param.flag);
         if let Some(value) = &param.value
             && !value.is_empty()
@@ -524,14 +640,129 @@ fn spawn_model(config: &PresetConfig) -> Result<std::process::Child, String> {
             cmd.arg(value);
         }
     }
+    if !has_metrics_flag {
+        // The metrics collector scrapes this endpoint while the run is up.
+        cmd.arg("--metrics");
+    }
     for env_var in &config.environment_variables {
         cmd.env(&env_var.name, &env_var.value);
     }
     if !config.cache_dir.is_empty() {
         cmd.env("LLAMA_CACHE", &config.cache_dir);
     }
-    cmd.spawn()
-        .map_err(|e| format!("failed to start `llama serve`: {e}"))
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start `llama serve`: {e}"))?;
+    let mut pumps = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        pumps.push(spawn_log_pump(
+            stdout,
+            "stdout",
+            log_writer.clone(),
+            output.clone(),
+        ));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        pumps.push(spawn_log_pump(stderr, "stderr", log_writer, output));
+    }
+    Ok((child, pumps))
+}
+
+/// Copies one child output stream line by line to the dashboard terminal,
+/// the in memory output buffer behind the live output panel, and the
+/// daily model log, so the child never blocks on a full pipe.
+fn spawn_log_pump<R>(
+    reader: R,
+    stream: &'static str,
+    log_writer: Arc<Mutex<DailyTextLog>>,
+    output: Arc<Mutex<OutputBuffer>>,
+) -> JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if stream == "stderr" {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+            let timestamp_ms = metrics::now_unix_ms();
+            if !line.trim().is_empty() {
+                output.lock().await.push(stream, &line, timestamp_ms);
+            }
+            log_writer
+                .lock()
+                .await
+                .write_line(stream, &line, timestamp_ms)
+                .await;
+        }
+    })
+}
+
+/// Appends model output to `model-<date>.log` in the log directory,
+/// rotating the file when the UTC date changes and pruning old files.
+struct DailyTextLog {
+    dir: PathBuf,
+    date: Option<String>,
+    file: Option<tokio::fs::File>,
+}
+
+impl DailyTextLog {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            date: None,
+            file: None,
+        }
+    }
+
+    async fn write_line(&mut self, stream: &str, line: &str, timestamp_ms: i64) {
+        if line.trim().is_empty() {
+            return;
+        }
+        let today = metrics::date_string_ms(timestamp_ms);
+        if self.date.as_deref() != Some(today.as_str()) {
+            metrics::prune_old_logs(&self.dir, &today);
+            self.date = Some(today.clone());
+            self.file = None;
+            if let Err(error) = tokio::fs::create_dir_all(&self.dir).await {
+                eprintln!(
+                    "failed to create log directory {}: {error}",
+                    self.dir.display()
+                );
+                return;
+            }
+            let path = self.dir.join(metrics::model_log_filename(&today));
+            match tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .await
+            {
+                Ok(file) => self.file = Some(file),
+                Err(error) => {
+                    eprintln!("failed to open model log {}: {error}", path.display());
+                    return;
+                }
+            }
+        }
+        if let Some(file) = self.file.as_mut() {
+            let text = format!(
+                "{} [{stream}] {line}\n",
+                metrics::format_timestamp_ms(timestamp_ms)
+            );
+            if let Err(error) = file.write_all(text.as_bytes()).await {
+                eprintln!("failed to write model log: {error}");
+            } else if let Err(error) = file.flush().await {
+                eprintln!("failed to flush model log: {error}");
+            }
+        }
+    }
 }
 
 async fn llama_healthy(host: &str, port: u16) -> bool {
@@ -570,6 +801,20 @@ impl RuntimeManager {
         self.status.read().await.clone()
     }
 
+    /// Returns buffered output lines with a sequence number above
+    /// `after`, oldest first. When `after` predates the retained
+    /// buffer, every retained line is returned.
+    pub async fn output_after(&self, after: u64) -> Vec<OutputLine> {
+        self.output
+            .lock()
+            .await
+            .lines
+            .iter()
+            .filter(|line| line.seq > after)
+            .cloned()
+            .collect()
+    }
+
     pub fn send_start(
         &self,
         preset_id: String,
@@ -598,7 +843,27 @@ impl RuntimeManager {
 
 impl Default for RuntimeManager {
     fn default() -> Self {
-        let (manager, _) = Self::new(None);
+        let (manager, _) = Self::new(None, std::env::temp_dir().join("llm-dashboard-logs"));
         manager
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_buffer_assigns_sequences_and_evicts_oldest() {
+        let mut buffer = OutputBuffer::new();
+        for index in 0..(OUTPUT_BUFFER_CAPACITY + 5) {
+            buffer.push("stdout", &format!("line {index}"), index as i64);
+        }
+        assert_eq!(buffer.lines.len(), OUTPUT_BUFFER_CAPACITY);
+        let first = buffer.lines.front().expect("buffer keeps newest lines");
+        assert_eq!(first.seq, 6);
+        assert_eq!(first.text, "line 5");
+        assert_eq!(first.timestamp, "1970-01-01T00:00:00.005Z");
+        let last = buffer.lines.back().expect("buffer has a last line");
+        assert_eq!(last.seq, (OUTPUT_BUFFER_CAPACITY + 5) as u64);
     }
 }

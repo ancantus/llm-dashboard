@@ -2,4 +2,5 @@
 /llm-dashboard.sqlite3
 /llm-dashboard.sqlite3-shm
 /llm-dashboard.sqlite3-wal
+/logs/
 /.env

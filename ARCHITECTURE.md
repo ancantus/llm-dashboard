@@ -20,14 +20,14 @@ migrations/                Versioned SQLite migrations
 web/                      Leptos dashboard source
 ```
 
-The current scaffold has the HTTP listener, a Leptos dashboard shell, health and process status routes, a stopped runtime status, metric and telemetry types, and SQLite startup with embedded migrations. The dashboard has no controls yet. The process manager, metric collector, platform telemetry providers, and preset routes remain to be implemented.
+The current scaffold has the HTTP listener, a Leptos dashboard shell, health and process status routes, a stopped runtime status, metric and telemetry types, and SQLite startup with embedded migrations. Platform telemetry providers remain to be implemented. The metric collector appends samples to daily binary logs and the dashboard shows recent samples as a table.
 
 ## Runtime flow
 
 1. The user creates or edits a named preset in the dashboard.
 2. The API validates and saves its executable path, model path, arguments, environment variables, and API defaults.
 3. On start, the runtime stops the active child process, creates a run record with an exact preset snapshot, and launches `llama-server`.
-4. A background task scrapes the selected `/metrics` values every five seconds and stores samples against the run and preset snapshot.
+4. A background task scrapes the selected `/metrics` values at the configured interval (default 60 seconds) while a run is starting or running, and appends each sample to the daily binary log. A run start record in the log ties samples to the run and preset name.
 5. Telemetry adapters collect supported host and GPU readings every five seconds. Each measurement includes an availability state so missing data is distinct from zero.
 6. The dashboard reads process status, telemetry, and metric history through the API. The dashboard does not proxy inference requests.
 
@@ -43,11 +43,11 @@ A preset is editable configuration. A run is one launch of a preset and contains
 
 ### Runtime manager
 
-The runtime manager owns the active child process. It permits one active run, stops that run before starting another, captures the most recent 500 lines of stdout and stderr for display in the UI, and records exit status. On Windows, it tries a graceful shutdown first, then force stops the process if needed.
+The runtime manager owns the active child process. It permits one active run, stops that run before starting another, keeps the most recent 1000 stdout and stderr lines in a memory buffer for the live output panel in the UI, appends them to the daily model log, and records exit status. On Windows, it tries a graceful shutdown first, then force stops the process if needed.
 
 ### Metrics collector
 
-The collector scrapes only the metric names listed in `REQUIREMENTS.md` every five seconds. It stores raw counter samples and sampled gauge values, then derives interval rates and ratios. Absent metrics are recorded as unavailable. The API must not report request latency because the described endpoint does not expose latency histograms.
+The collector scrapes only the metric names listed in `REQUIREMENTS.md` at the configured interval (default 60 seconds). It appends raw counter samples and sampled gauge values to a framed binary log, one file per UTC day, with values stored as XOR deltas against the previous sample of the same run. A checkpoint index file beside each day log lets readers seek to a time range and decode from there. Absent metrics are recorded as unavailable through a validity bitmap. The API must not report request latency because the described endpoint does not expose latency histograms. Deriving interval rates and ratios from stored samples remains future work.
 
 ### Host telemetry
 
@@ -55,7 +55,7 @@ A common telemetry interface returns supported readings and availability every f
 
 ### Storage
 
-SQLx manages SQLite through async queries and versioned migrations. The database file lives next to the executable by default. Startup applies the migrations embedded in the executable. Retention cleanup removes expired history after 90 days. The initial schema stores presets, runs and snapshots, metric samples, derived measurements, and telemetry samples.
+SQLx manages SQLite through async queries and versioned migrations. The database file lives next to the executable by default. Startup applies the migrations embedded in the executable. Metric samples are not stored in SQLite. They live in append only daily binary log files in a `logs` directory beside the executable, and day files dating seven days or more are deleted. Model stdout and stderr go to a daily text log in the same directory. The initial schema stores presets and runtime state. The runs, metric sample, derived measurement, and telemetry tables from the first migration remain unused placeholders.
 
 ### Dashboard
 
@@ -86,13 +86,13 @@ The route design is provisional. The API binds to `127.0.0.1:3000` by default, a
 - Manage one `llama-server` child process at a time. Starting another run stops the active process first.
 - On Windows, try graceful shutdown before force stopping the process.
 - Keep an exact preset snapshot for each run. Edit presets in the UI. Do not add preset import or export in v1.
-- Scrape selected `llama-server` metrics and sample host telemetry every five seconds.
-- Retain history for 90 days by default. Store the SQLite database next to the executable by default.
+- Scrape selected `llama-server` metrics at a configurable interval (default 60 seconds). Sample host telemetry every five seconds once telemetry lands.
+- Retain daily metric logs for seven days, then delete the day files. Store the SQLite database next to the executable by default.
 - Use SQLx async queries with compile-time checked query macros. Commit the generated `.sqlx` metadata so normal builds and CI do not need a development database. Refresh and check the metadata when queries or migrations change.
 - Search the documented standard and DCH driver locations for `nvml.dll`. If NVML cannot load, show GPU readings as unavailable. Do not use `nvidia-smi` as a fallback.
 - Do not add app-level authentication in v1. Network access controls determine who can reach the server, and anyone who can reach it can control runs and edit presets.
 - Show one run at a time in simple time series charts. Let users choose metrics and inspect values on hover. Do not add zoom or pan in v1.
-- Show the most recent 500 lines of `llama-server` stdout and stderr in the UI.
+- Show the most recent 1000 buffered lines of `llama-server` stdout and stderr in the UI, polled by sequence number every second.
 - Prefer a single Windows executable with dashboard assets embedded. A ZIP package is an acceptable fallback if embedding is impractical.
 - Statically link the Visual C++ runtime for the Windows executable. Check the built executable to confirm the CRT is linked as intended.
 - Report unavailable measurements as unavailable. Never treat missing telemetry as zero or report request latency without a latency source.
