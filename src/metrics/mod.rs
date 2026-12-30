@@ -143,7 +143,7 @@ fn parse_metric(body: &str, name: &str) -> Option<f64> {
 /// body on a 200 response. On failure the error string says what
 /// failed, such as a refused connection, a timeout, or the HTTP
 /// status the server answered with.
-pub async fn fetch_metrics(host: &str, port: u16) -> Result<String, String> {
+pub async fn fetch_metrics(host: &str, port: u16, model: &str) -> Result<String, String> {
     let connect_host = if host == "0.0.0.0" || host == "::" {
         "127.0.0.1"
     } else {
@@ -153,8 +153,12 @@ pub async fn fetch_metrics(host: &str, port: u16) -> Result<String, String> {
         let mut stream = TcpStream::connect((connect_host, port))
             .await
             .map_err(|error| format!("connect failed: {error}"))?;
+        let request = format!(
+            "GET /metrics?model={} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            encode_query_component(model)
+        );
         stream
-            .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .write_all(request.as_bytes())
             .await
             .map_err(|error| format!("send failed: {error}"))?;
         let mut raw: Vec<u8> = Vec::new();
@@ -201,6 +205,19 @@ pub async fn fetch_metrics(host: &str, port: u16) -> Result<String, String> {
     } else {
         Ok(body.to_string())
     }
+}
+
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 /// True when the response headers promise a body length that has
@@ -283,6 +300,9 @@ pub fn spawn_collector(
             if !matches!(status.state, ProcessState::Starting | ProcessState::Running) {
                 continue;
             }
+            if status.state == ProcessState::Starting {
+                continue;
+            }
             if active_run.as_deref() != Some(run_id.as_str()) {
                 active_run = Some(run_id.clone());
                 next_attempt = Instant::now();
@@ -304,20 +324,10 @@ pub fn spawn_collector(
                 }
             };
 
-            // In router mode the model server instance listens on a
-            // dynamic localhost port that the serve log line reports.
-            // The service port only proxies inference endpoints and
-            // does not answer /metrics with model counters. Fall back
-            // to the service port while the instance port is unknown
-            // in the running state, and stay quiet while starting.
-            let instance_port = runtime.instance_port().await;
-            let (scrape_host, scrape_port) = match instance_port {
-                Some(port) => ("127.0.0.1".to_string(), port),
-                None if status.state == ProcessState::Starting => continue,
-                None => (llama_host.clone(), llama_port),
-            };
-
-            match fetch_metrics(&scrape_host, scrape_port).await {
+            // The llama.cpp router proxies /metrics to the model named
+            // by the query parameter. This keeps scraping on the stable
+            // service address instead of the model's dynamic child port.
+            match fetch_metrics(&llama_host, llama_port, &preset_name).await {
                 Ok(body) => {
                     let sample = BinarySample {
                         timestamp_ms: now_unix_ms(),
@@ -332,7 +342,7 @@ pub fn spawn_collector(
                 }
                 Err(reason) => {
                     eprintln!(
-                        "metrics scrape of {scrape_host}:{scrape_port} failed ({reason}); will retry"
+                        "metrics scrape of {llama_host}:{llama_port} for model {preset_name:?} failed ({reason}); will retry"
                     );
                     next_attempt = Instant::now() + FAILED_SCRAPE_RETRY.min(interval);
                 }
