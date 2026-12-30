@@ -6,7 +6,6 @@ use axum::{
     routing::{get, post, put},
 };
 use leptos::{prelude::*, tachys::view::RenderHtml};
-use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
@@ -40,15 +39,11 @@ pub fn router(pool: SqlitePool, runtime_manager: RuntimeManager) -> Router {
             "/api/presets/{id}",
             put(update_preset).delete(delete_preset),
         )
-        .route("/api/runs", post(start_run))
-        .route("/api/runs/stop", post(stop_run))
+        .route("/api/presets/{id}/start", post(start_preset))
+        .route("/api/presets/stop", post(stop_preset))
+        .route("/api/presets/{id}/status", get(preset_status))
         .route("/api/status", get(status))
         .with_state(state)
-}
-
-#[derive(Deserialize)]
-struct StartRunRequest {
-    preset_id: String,
 }
 
 async fn index(State(state): State<AppState>) -> Result<Html<String>, StatusCode> {
@@ -111,11 +106,11 @@ async fn status(State(state): State<AppState>) -> Json<RuntimeStatus> {
     Json(state.runtime_manager.get_status().await)
 }
 
-async fn start_run(
+async fn start_preset(
     State(state): State<AppState>,
-    Json(request): Json<StartRunRequest>,
+    Path(preset_id): Path<String>,
 ) -> Result<Json<RuntimeStatus>, (StatusCode, String)> {
-    let preset = presets::get(&state.pool, &request.preset_id)
+    let preset = presets::get(&state.pool, &preset_id)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Preset not found".to_string()))?;
@@ -128,7 +123,7 @@ async fn start_run(
 
     state
         .runtime_manager
-        .send_start(request.preset_id.clone(), run_id.clone(), config)
+        .send_start(preset_id.clone(), run_id.clone(), config)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     // Return current status (will be updated by background worker)
@@ -136,8 +131,9 @@ async fn start_run(
     Ok(Json(status))
 }
 
-async fn stop_run(
+async fn stop_preset(
     State(state): State<AppState>,
+    Path(_preset_id): Path<String>,
 ) -> Result<Json<RuntimeStatus>, (StatusCode, String)> {
     state
         .runtime_manager
@@ -147,6 +143,22 @@ async fn stop_run(
     // Return current status (will be updated by background worker)
     let status = state.runtime_manager.get_status().await;
     Ok(Json(status))
+}
+
+async fn preset_status(
+    State(state): State<AppState>,
+    Path(preset_id): Path<String>,
+) -> Result<Json<RuntimeStatus>, (StatusCode, String)> {
+    // Check if this preset is currently running
+    let runtime_status = state.runtime_manager.get_status().await;
+
+    if runtime_status.active_preset_id == Some(preset_id.clone()) {
+        // Preset is running - return detailed status
+        Ok(Json(runtime_status))
+    } else {
+        // Preset is not running - return stopped status
+        Ok(Json(RuntimeStatus::stopped()))
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -179,6 +191,7 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                 <p class="detail">API defaults: {format!("temperature {} · top-p {} · top-k {} · max tokens {} · repeat penalty {}", defaults.temperature, defaults.top_p, defaults.top_k, if defaults.max_tokens == -1 { "unlimited".to_string() } else { defaults.max_tokens.to_string() }, defaults.repeat_penalty)}</p>
             </div>
             <div class="preset-actions">
+                <button class="primary" type="button" onclick="startPreset(this)" data-id=id.clone() data-name={preset.name.clone()}>Start</button>
                 <button class="secondary" type="button" onclick="editPreset(this)" data-preset=preset_json>Edit</button>
                 <button class="danger" type="button" onclick="deletePreset(this)" data-id=id>Delete</button>
             </div>
@@ -205,9 +218,12 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                         <div class="section-heading">
                             <div>
                                 <p class="eyebrow">RUNTIME</p>
-                                <h2>No active run</h2>
+                                <h2 id="runtime-status-text">No active run</h2>
                             </div>
-                            <button disabled>Start run</button>
+                            <div style="display: flex; gap: 8px; align-items: center;">
+                                <span id="runtime-status" class="status"><span class="status-dot"></span>Stopped</span>
+                                <button id="stop-btn" style="display: none;" class="danger" onclick="stopPreset()">Stop</button>
+                            </div>
                         </div>
                         <p class="muted">Create a preset to configure llama-server.</p>
                     </section>
@@ -316,6 +332,95 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                     if (!confirm('Delete this preset?')) return;
                     const response = await fetch(`/api/presets/${encodeURIComponent(button.dataset.id)}`, { method: 'DELETE' });
                     if (response.ok) location.reload(); else alert('Could not delete preset.');
+                }
+                async function updateRuntimeStatus() {
+                    try {
+                        const response = await fetch('/api/status');
+                        if (response.ok) {
+                            const status = await response.json();
+                            const statusEl = document.getElementById('runtime-status');
+                            const statusTextEl = document.getElementById('runtime-status-text');
+                            const stopBtn = document.getElementById('stop-btn');
+                            if (statusEl && statusTextEl && stopBtn) {
+                                const dot = statusEl.querySelector('.status-dot');
+                                if (dot) {
+                                    if (status.state === 'running') {
+                                        dot.style.background = '#89d65b';
+                                        statusTextEl.textContent = `Running: ${status.active_preset_id || 'unknown'}`;
+                                        stopBtn.style.display = 'block';
+                                    } else if (status.state === 'starting') {
+                                        dot.style.background = '#f0b73e';
+                                        statusTextEl.textContent = 'Starting...';
+                                        stopBtn.style.display = 'block';
+                                    } else if (status.state === 'stopping') {
+                                        dot.style.background = '#f0b73e';
+                                        statusTextEl.textContent = 'Stopping...';
+                                        stopBtn.style.display = 'none';
+                                        stopBtn.disabled = true;
+                                    } else if (status.state === 'failed') {
+                                        dot.style.background = '#e06c73';
+                                        statusTextEl.textContent = `Failed: ${status.message || 'unknown error'}`;
+                                        stopBtn.style.display = 'none';
+                                    } else {
+                                        dot.style.background = '#89948e';
+                                        statusTextEl.textContent = 'No active run';
+                                        stopBtn.style.display = 'none';
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        console.error('Failed to fetch runtime status:', e);
+                    }
+                }
+                async function startPreset(button) {
+                    const presetId = button.dataset.id;
+                    const presetName = button.dataset.name;
+                    try {
+                        const response = await fetch(`/api/presets/${encodeURIComponent(presetId)}/start`, { method: 'POST' });
+                        if (response.ok) {
+                            button.disabled = true;
+                            button.textContent = 'Starting...';
+                            updateRuntimeStatus();
+                            const poll = async () => {
+                                const status = await (await fetch('/api/status')).json();
+                                if (status.state === 'running' || status.state === 'starting') {
+                                    setTimeout(poll, 1000);
+                                } else {
+                                    button.disabled = false;
+                                    button.textContent = 'Start';
+                                    location.reload();
+                                }
+                            };
+                            poll();
+                        } else {
+                            alert('Could not start preset. Check that it exists and is valid.');
+                        }
+                    } catch (e) {
+                        alert('Failed to start preset: ' + e);
+                        button.disabled = false;
+                    }
+                }
+                async function stopPreset() {
+                    try {
+                        const response = await fetch('/api/presets/stop', { method: 'POST' });
+                        if (response.ok) {
+                            updateRuntimeStatus();
+                            const poll = async () => {
+                                const status = await (await fetch('/api/status')).json();
+                                if (status.state === 'stopping') {
+                                    setTimeout(poll, 500);
+                                } else {
+                                    location.reload();
+                                }
+                            };
+                            poll();
+                        } else {
+                            alert('Could not stop runtime.');
+                        }
+                    } catch (e) {
+                        alert('Failed to stop runtime: ' + e);
+                    }
                 }"#}</script>
             </body>
         </html>
