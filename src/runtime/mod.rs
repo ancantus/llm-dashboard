@@ -89,8 +89,8 @@ pub struct RuntimeManager {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresetConfig {
-    pub executable: String,
-    pub model_path: String,
+    pub model: String,
+    pub cache_dir: String,
     pub host: String,
     pub port: u16,
     pub context_size: i32,
@@ -109,8 +109,8 @@ pub struct EnvironmentVariable {
 impl From<&Preset> for PresetConfig {
     fn from(preset: &Preset) -> Self {
         PresetConfig {
-            executable: preset.server_executable.clone(),
-            model_path: preset.model_path.clone(),
+            model: preset.model.clone(),
+            cache_dir: preset.cache_dir.clone(),
             host: preset.server_settings.host.clone(),
             port: preset.server_settings.port,
             context_size: preset.server_settings.context_size as i32,
@@ -463,11 +463,14 @@ impl RuntimeManager {
 fn launch_process_from_config(config: &PresetConfig) -> Result<std::process::Child, String> {
     use std::process::Command;
 
-    let executable = &config.executable;
-    let model_path = &config.model_path;
-
-    let mut cmd = Command::new(executable);
-    cmd.arg("-m").arg(model_path);
+    // `llama` is expected to be on PATH; the dashboard does not track
+    // executables or model files. A missing model is downloaded by
+    // llama.cpp into LLAMA_CACHE.
+    let mut cmd = Command::new("llama");
+    cmd.arg("serve");
+    if !config.model.is_empty() {
+        cmd.arg("-hf").arg(&config.model);
+    }
     cmd.arg("--host").arg(&config.host);
     cmd.arg("--port").arg(config.port.to_string());
 
@@ -484,9 +487,7 @@ fn launch_process_from_config(config: &PresetConfig) -> Result<std::process::Chi
     }
 
     match config.gpu_layers {
-        GpuLayers::Auto => {
-            cmd.arg("--gpu-layers");
-        }
+        GpuLayers::Auto => {}
         GpuLayers::All => {
             cmd.arg("--gpu-layers").arg("-1");
         }
@@ -498,6 +499,9 @@ fn launch_process_from_config(config: &PresetConfig) -> Result<std::process::Chi
     // Set environment variables
     for env_var in &config.environment_variables {
         cmd.env(&env_var.name, &env_var.value);
+    }
+    if !config.cache_dir.is_empty() {
+        cmd.env("LLAMA_CACHE", &config.cache_dir);
     }
 
     cmd.spawn()

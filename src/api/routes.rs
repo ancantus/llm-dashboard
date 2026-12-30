@@ -177,15 +177,20 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
         let preset_json = serde_json::json!({
             "id": preset.id,
             "name": preset.name,
-            "server_executable": preset.server_executable,
-            "model_path": preset.model_path,
+            "model": preset.model,
+            "cache_dir": preset.cache_dir,
             "server_settings": settings,
             "environment_variables": environment,
             "api_defaults": defaults,
         }).to_string();
+        let subtitle = if preset.cache_dir.is_empty() {
+            preset.model.clone()
+        } else {
+            format!("{} · {}", preset.model, preset.cache_dir)
+        };
         view! {
         <article class="preset-card">
-            <div><h3>{preset.name.clone()}</h3><p class="muted">{preset.server_executable.clone()}{" · "}{preset.model_path.clone()}</p>
+            <div><h3>{preset.name.clone()}</h3><p class="muted">{subtitle}</p>
                 <p class="detail">Server: {format!("{}:{} · context {} · parallel {} · threads {} · GPU layers {}", settings.host, settings.port, if settings.context_size == 0 { "model default".to_string() } else { settings.context_size.to_string() }, if settings.parallelism == -1 { "auto".to_string() } else { settings.parallelism.to_string() }, settings.threads.map_or("default".to_string(), |n| n.to_string()), match settings.gpu_layers { GpuLayers::Auto => "auto".to_string(), GpuLayers::All => "all".to_string(), GpuLayers::Count(n) => n.to_string() })}</p>
                 <p class="detail">Environment: {env_text}</p>
                 <p class="detail">API defaults: {format!("temperature {} · top-p {} · top-k {} · max tokens {} · repeat penalty {}", defaults.temperature, defaults.top_p, defaults.top_k, if defaults.max_tokens == -1 { "unlimited".to_string() } else { defaults.max_tokens.to_string() }, defaults.repeat_penalty)}</p>
@@ -238,11 +243,11 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                         <form id="preset-form" hidden onsubmit="return savePreset(event)">
                             <input name="id" type="hidden"/>
                             <label>Name<input name="name" required/></label>
-                            <label>llama-server executable<input name="server_executable" required/></label>
-                            <label>Model path<input name="model_path" required/></label>
+                            <label>Model<input name="model" placeholder="bartowski/Qwen_Qwen3.5-35B-A3B-GGUF:Q4_K_M" required/><small>Passed to llama.cpp as -hf; downloaded into the cache if missing</small></label>
+                            <label>Cache directory<input name="cache_dir" placeholder="llama.cpp model cache directory"/><small>Set as LLAMA_CACHE for llama-server; leave blank to inherit the dashboard environment</small></label>
                             <fieldset><legend>llama-server settings</legend>
-                                <label>Host<input name="host" value="127.0.0.1" required/></label>
-                                <label>Port<input name="port" type="number" min="1" max="65535" value="9931" required/></label>
+                                <label>Host<input name="host" value="0.0.0.0" required/></label>
+                                <label>Port<input name="port" type="number" min="1" max="65535" value="11434" required/></label>
                                 <label>Context size<input name="context_size" type="number" min="0" value="0" required/><small>0 uses the model default</small></label>
                                 <label>Parallel slots<input name="parallelism" type="number" min="-1" value="-1" required/><small>-1 selects automatic</small></label>
                                 <label>CPU threads<input name="threads" type="number" min="1" placeholder="Use llama.cpp default"/></label>
@@ -281,8 +286,8 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                     form.hidden = false;
                     form.elements.id.value = preset.id;
                     form.elements.name.value = preset.name;
-                    form.elements.server_executable.value = preset.server_executable;
-                    form.elements.model_path.value = preset.model_path;
+                    form.elements.model.value = preset.model;
+                    form.elements.cache_dir.value = preset.cache_dir;
                     document.getElementById('environment-rows').replaceChildren();
                     preset.environment_variables.forEach(variable => addEnvironmentRow(variable.name, variable.value));
                     const settings = preset.server_settings;
@@ -323,7 +328,7 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                     const id = data.get('id');
                     const gpuMode = data.get('gpu_layers_mode');
                     const gpu_layers = gpuMode === 'count' ? { mode: 'count', count: Number(data.get('gpu_layers_count')) } : { mode: gpuMode };
-                    const payload = { name: data.get('name'), server_executable: data.get('server_executable'), model_path: data.get('model_path'), server_settings: { host: data.get('host'), port: Number(data.get('port')), context_size: Number(data.get('context_size')), parallelism: Number(data.get('parallelism')), threads: data.get('threads') ? Number(data.get('threads')) : null, gpu_layers }, environment_variables, api_defaults: { temperature: Number(data.get('temperature')), top_p: Number(data.get('top_p')), top_k: Number(data.get('top_k')), max_tokens: Number(data.get('max_tokens')), repeat_penalty: Number(data.get('repeat_penalty')) } };
+                    const payload = { name: data.get('name'), model: data.get('model'), cache_dir: data.get('cache_dir'), server_settings: { host: data.get('host'), port: Number(data.get('port')), context_size: Number(data.get('context_size')), parallelism: Number(data.get('parallelism')), threads: data.get('threads') ? Number(data.get('threads')) : null, gpu_layers }, environment_variables, api_defaults: { temperature: Number(data.get('temperature')), top_p: Number(data.get('top_p')), top_k: Number(data.get('top_k')), max_tokens: Number(data.get('max_tokens')), repeat_penalty: Number(data.get('repeat_penalty')) } };
                     const response = await fetch(id ? `/api/presets/${encodeURIComponent(id)}` : '/api/presets', { method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
                     if (response.ok) location.reload(); else alert('Could not save preset. Check that its name is unique and all values are valid.');
                     return false;
