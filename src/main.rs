@@ -1,6 +1,7 @@
 mod api;
 pub mod catalog;
 pub mod config;
+pub mod logging;
 pub mod metrics;
 pub mod runtime;
 pub mod storage;
@@ -29,6 +30,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (runtime_manager, _command_tx) = runtime::RuntimeManager::new(
         Some(database_path.to_string_lossy().to_string()),
         log_dir.clone(),
+        config.verbose(),
     );
     metrics::spawn_collector(
         database.clone(),
