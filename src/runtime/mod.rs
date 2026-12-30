@@ -108,9 +108,9 @@ impl From<&Preset> for PresetConfig {
             model_path: preset.model_path.clone(),
             host: preset.server_settings.host.clone(),
             port: preset.server_settings.port,
-            context_size: preset.server_settings.context_size as i32,
-            parallelism: preset.server_settings.parallelism as i32,
-            threads: preset.server_settings.threads.map(|t| t as i32),
+            context_size: preset.server_settings.context_size,
+            parallelism: preset.server_settings.parallelism,
+            threads: preset.server_settings.threads,
             gpu_layers: preset.server_settings.gpu_layers.clone(),
             environment_variables: preset
                 .environment_variables
