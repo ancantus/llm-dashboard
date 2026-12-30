@@ -68,25 +68,44 @@ async fn list_presets(State(state): State<AppState>) -> Result<Json<Vec<Preset>>
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+fn normalize_preset_input(input: &mut PresetInput) {
+    input.name = input.name.trim().to_string();
+    input.model = input.model.trim().to_string();
+    for param in &mut input.cli_params {
+        param.flag = param.flag.trim().to_string();
+        if let Some(value) = &mut param.value {
+            *value = value.trim().to_string();
+        }
+    }
+    for var in &mut input.environment_variables {
+        var.name = var.name.trim().to_string();
+    }
+}
+
 async fn create_preset(
     State(state): State<AppState>,
-    Json(input): Json<PresetInput>,
-) -> Result<(StatusCode, Json<Preset>), StatusCode> {
+    Json(mut input): Json<PresetInput>,
+) -> Result<(StatusCode, Json<Preset>), (StatusCode, String)> {
+    normalize_preset_input(&mut input);
+    crate::catalog::validate_preset_input(&input).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     presets::create(&state.pool, input)
         .await
         .map(|preset| (StatusCode::CREATED, Json(preset)))
-        .map_err(|_| StatusCode::BAD_REQUEST)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 async fn update_preset(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(input): Json<PresetInput>,
-) -> Result<Json<Preset>, StatusCode> {
-    presets::update(&state.pool, &id, input)
-        .await
-        .map(|preset| preset.map(Json).ok_or(StatusCode::NOT_FOUND))
-        .map_err(|_| StatusCode::BAD_REQUEST)?
+    Json(mut input): Json<PresetInput>,
+) -> Result<Json<Preset>, (StatusCode, String)> {
+    normalize_preset_input(&mut input);
+    crate::catalog::validate_preset_input(&input).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    match presets::update(&state.pool, &id, input).await {
+        Ok(Some(preset)) => Ok(Json(preset)),
+        Ok(None) => Err((StatusCode::NOT_FOUND, "Preset not found".to_string())),
+        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+    }
 }
 
 async fn delete_preset(
@@ -195,6 +214,14 @@ fn Dashboard(
             llama_host, llama_port, llama_cache_dir
         )
     };
+    let param_options = crate::catalog::CLI_PARAMS
+        .iter()
+        .map(|spec| view! { <option value=spec.flag label=spec.description></option> })
+        .collect_view();
+    let env_options = crate::catalog::ENV_VARS
+        .iter()
+        .map(|spec| view! { <option value=spec.name label=spec.description></option> })
+        .collect_view();
     let preset_rows = presets.iter().map(|preset| {
         let environment = &preset.environment_variables;
         let env_text = if environment.is_empty() {
@@ -284,31 +311,8 @@ fn Dashboard(
                                 <div id="environment-rows"></div>
                                 <button type="button" class="secondary" onclick="addEnvironmentRow()">+ Add environment variable</button>
                             </fieldset>
-                            <datalist id="llama-arg-options">
-                                <option value="--ctx-size" label="context size"></option>
-                                <option value="--parallel" label="parallel slots"></option>
-                                <option value="--threads" label="CPU threads"></option>
-                                <option value="--gpu-layers" label="GPU layers (-1 = all)"></option>
-                                <option value="--batch-size" label="logical batch size"></option>
-                                <option value="--ubatch-size" label="physical batch size"></option>
-                                <option value="--cache-type-k" label="KV cache type for K"></option>
-                                <option value="--cache-type-v" label="KV cache type for V"></option>
-                                <option value="--flash-attn" label="Flash Attention (on/off/auto)"></option>
-                                <option value="--temp" label="temperature"></option>
-                                <option value="--top-k" label="top-k sampling"></option>
-                                <option value="--top-p" label="top-p sampling"></option>
-                                <option value="--min-p" label="min-p sampling"></option>
-                                <option value="--repeat-penalty" label="repeat penalty"></option>
-                                <option value="--predict" label="max tokens to predict"></option>
-                                <option value="--metrics" label="enable /metrics endpoint"></option>
-                                <option value="--moe-cache-fit" label="fit MoE experts to free memory"></option>
-                                <option value="--jinja" label="jinja chat templates"></option>
-                            </datalist>
-                            <datalist id="llama-env-options">
-                                <option value="LLAMA_CACHE"></option>
-                                <option value="CUDA_VISIBLE_DEVICES"></option>
-                                <option value="HIP_VISIBLE_DEVICES"></option>
-                            </datalist>
+                            <datalist id="llama-arg-options">{param_options}</datalist>
+                            <datalist id="llama-env-options">{env_options}</datalist>
                             <button type="submit">Save preset</button>
                             <button type="button" class="secondary" onclick="closePresetForm()">Cancel</button>
                         </form>
@@ -365,7 +369,7 @@ fn Dashboard(
                     const id = data.get('id');
                     const payload = { name: data.get('name'), model: data.get('model'), cli_params, environment_variables };
                     const response = await fetch(id ? `/api/presets/${encodeURIComponent(id)}` : '/api/presets', { method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-                    if (response.ok) location.reload(); else alert('Could not save preset. Check that its name is unique and all values are valid.');
+                    if (response.ok) location.reload(); else { const text = await response.text(); alert(text ? `Could not save preset: ${text}` : 'Could not save preset.'); }
                     return false;
                 }
                 async function deletePreset(button) {

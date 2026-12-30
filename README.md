@@ -10,7 +10,8 @@ cargo run
 
 Run `llm-dashboard --help` for all options. Host-level settings can be passed as CLI flags (which take precedence) or environment variables:
 
-- `--port` / `LLM_DASHBOARD_PORT` — dashboard listen port (default `3000`). The server still binds to localhost.
+- `--interface` / `LLM_DASHBOARD_INTERFACE` — dashboard bind address (default `127.0.0.1`).
+- `--port` / `LLM_DASHBOARD_PORT` — dashboard listen port (default `3000`).
 - `--llama-host` / `LLM_DASHBOARD_LLAMA_HOST` — host `llama serve` binds on (default `0.0.0.0`).
 - `--llama-port` / `LLM_DASHBOARD_LLAMA_PORT` — port `llama serve` listens on (default `11434`).
 - `--llama-cache` / `LLM_DASHBOARD_LLAMA_CACHE` — model cache directory passed to `llama serve` as `LLAMA_CACHE` (default: inherit the dashboard environment).
