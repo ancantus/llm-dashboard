@@ -25,10 +25,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let database_path = storage::database_path()?;
     let database = storage::connect(database_path.clone()).await?;
-    let (runtime_manager, _command_tx) =
-        runtime::RuntimeManager::new(Some(database_path.to_string_lossy().to_string()));
+    let log_dir = metrics::default_log_directory()?;
+    let (runtime_manager, _command_tx) = runtime::RuntimeManager::new(
+        Some(database_path.to_string_lossy().to_string()),
+        log_dir.clone(),
+    );
+    metrics::spawn_collector(
+        database.clone(),
+        runtime_manager.clone(),
+        config.llama_host().to_string(),
+        config.llama_port(),
+        config.metrics_interval(),
+        log_dir.clone(),
+    );
     let listener = TcpListener::bind(config.listen_address()).await?;
-    let app = api::router(database, runtime_manager, &config);
+    let app = api::router(database, runtime_manager, &config, log_dir);
 
     let cache_suffix = if config.llama_cache_dir().is_empty() {
         String::new()

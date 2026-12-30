@@ -3,12 +3,14 @@ use std::{
     io::Write,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
 
 const DEFAULT_INTERFACE: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 3000;
 const DEFAULT_LLAMA_HOST: &str = "0.0.0.0";
 const DEFAULT_LLAMA_PORT: u16 = 11434;
+const DEFAULT_METRICS_INTERVAL_SECS: u64 = 60;
 
 pub struct AppConfig {
     interface: IpAddr,
@@ -16,6 +18,7 @@ pub struct AppConfig {
     llama_host: String,
     llama_port: u16,
     llama_cache_dir: String,
+    metrics_interval_secs: u64,
 }
 
 impl AppConfig {
@@ -27,6 +30,10 @@ impl AppConfig {
         let llama_port =
             env_or("LLM_DASHBOARD_LLAMA_PORT", DEFAULT_LLAMA_PORT.to_string())?.parse()?;
         let llama_cache_dir = env_or("LLM_DASHBOARD_LLAMA_CACHE", String::new())?;
+        let metrics_interval_secs = parse_metrics_interval(&env_or(
+            "LLM_DASHBOARD_METRICS_INTERVAL",
+            DEFAULT_METRICS_INTERVAL_SECS.to_string(),
+        )?)?;
 
         Ok(Self {
             interface,
@@ -34,6 +41,7 @@ impl AppConfig {
             llama_host,
             llama_port,
             llama_cache_dir,
+            metrics_interval_secs,
         })
     }
 
@@ -73,6 +81,10 @@ impl AppConfig {
                 "--llama-cache" => {
                     self.llama_cache_dir = next_value(args, &mut i, &flag, inline_value)?;
                 }
+                "--metrics-interval" => {
+                    let value = next_value(args, &mut i, &flag, inline_value)?;
+                    self.metrics_interval_secs = parse_metrics_interval(&value)?;
+                }
                 _ => return Err(format!("unknown argument: {arg}").into()),
             }
             i += 1;
@@ -95,6 +107,20 @@ impl AppConfig {
     pub fn llama_cache_dir(&self) -> &str {
         &self.llama_cache_dir
     }
+
+    pub fn metrics_interval(&self) -> Duration {
+        Duration::from_secs(self.metrics_interval_secs)
+    }
+}
+
+fn parse_metrics_interval(value: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let secs: u64 = value.parse().map_err(|_| {
+        format!("invalid metrics interval: {value:?} (expected a positive number of seconds)")
+    })?;
+    if secs == 0 {
+        return Err("metrics interval must be at least 1 second".into());
+    }
+    Ok(secs)
 }
 
 fn next_value(
@@ -147,6 +173,7 @@ pub fn write_usage<W: Write>(out: &mut W) -> io::Result<()> {
          \x20     --llama-host <HOST>  Host llama-server binds on (default: {DEFAULT_LLAMA_HOST}) [env: LLM_DASHBOARD_LLAMA_HOST]\n\
          \x20     --llama-port <PORT>  Port llama-server listens on (default: {DEFAULT_LLAMA_PORT}) [env: LLM_DASHBOARD_LLAMA_PORT]\n\
          \x20     --llama-cache <DIR>  Model cache directory passed to llama-server as LLAMA_CACHE (default: inherit) [env: LLM_DASHBOARD_LLAMA_CACHE]\n\
+         \x20     --metrics-interval <SECS>  Scrape llama-server /metrics every SECS seconds while a preset runs (default: {DEFAULT_METRICS_INTERVAL_SECS}) [env: LLM_DASHBOARD_METRICS_INTERVAL]\n\
          \x20 -h, --help               Print this help and exit\n\
          \n\
          Command-line values take precedence over environment variables.\n"
