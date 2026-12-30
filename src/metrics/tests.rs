@@ -1,0 +1,360 @@
+use super::*;
+
+const SAMPLE_BODY: &str = "\
+# HELP llamacpp:prompt_tokens_total Total prompt tokens processed.
+llamacpp:prompt_tokens_total_extra 999
+llamacpp:prompt_tokens_total 1234
+llamacpp:prompt_tokens_cached_total 100
+llamacpp:prompt_seconds_total 1.25e2
+llamacpp:tokens_predicted_total 5678
+llamacpp:tokens_predicted_seconds_total 42.5
+llamacpp:requests_processing{slot=\"1\"} 2
+llamacpp:n_tokens_max 8192
+llamacpp:kv_preemptions_total 3
+";
+
+fn temp_log_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "llm-dashboard-metrics-test-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp log dir");
+    dir
+}
+
+fn sample(timestamp_ms: i64, run_id: &str, preset: &str, values: Vec<Option<f64>>) -> BinarySample {
+    BinarySample {
+        timestamp_ms,
+        run_id: run_id.to_string(),
+        preset_name: preset.to_string(),
+        values,
+    }
+}
+
+#[test]
+fn parses_selected_metrics_in_order() {
+    let values = parse_metrics(SAMPLE_BODY);
+    assert_eq!(values.len(), SELECTED_METRICS.len());
+    assert_eq!(values[0], Some(1234.0));
+    assert_eq!(values[1], Some(100.0));
+    assert_eq!(values[2], Some(125.0));
+    assert_eq!(values[3], Some(5678.0));
+    assert_eq!(values[4], Some(42.5));
+    // Absent metrics stay unavailable instead of reading as zero.
+    assert_eq!(values[5], None);
+    assert_eq!(values[7], Some(2.0));
+    assert_eq!(values[9], Some(8192.0));
+    assert_eq!(values[12], Some(3.0));
+    assert_eq!(values[13], None);
+}
+
+#[test]
+fn formats_epoch_timestamps() {
+    assert_eq!(format_timestamp_ms(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(
+        format_timestamp_ms(1_700_000_000_123),
+        "2023-11-14T22:13:20.123Z"
+    );
+    assert_eq!(date_string_ms(1_700_000_000_123), "2023-11-14");
+    assert_eq!(format_timestamp_ms(-1), "1969-12-31T23:59:59.999Z");
+}
+
+#[test]
+fn crc32_matches_standard_check_value() {
+    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    assert_eq!(crc32(b""), 0);
+}
+
+#[test]
+fn varints_round_trip() {
+    for value in [
+        i64::MIN,
+        -1_000_000,
+        -1,
+        0,
+        1,
+        63,
+        64,
+        300,
+        1_700_000_000_000,
+        i64::MAX,
+    ] {
+        let mut out = Vec::new();
+        encode_zigzag(&mut out, value);
+        let mut reader = SliceReader::new(&out);
+        assert_eq!(reader.zigzag(), Some(value));
+        assert!(reader.is_done());
+    }
+    for value in [0u64, 127, 128, 16_384, u64::MAX] {
+        let mut out = Vec::new();
+        encode_varint(&mut out, value);
+        let mut reader = SliceReader::new(&out);
+        assert_eq!(reader.varint(), Some(value));
+        assert!(reader.is_done());
+    }
+}
+
+#[test]
+fn xor_values_round_trip_against_previous() {
+    let sequence = [0.0, 0.0, 1.5, 1.5, 42.25, 42.25, 1e20, -3.5, 8192.0];
+    let mut out = Vec::new();
+    let mut previous = 0.0;
+    for value in sequence {
+        encode_xor_value(&mut out, previous, value);
+        previous = value;
+    }
+    let mut reader = SliceReader::new(&out);
+    let mut previous = 0.0;
+    for expected in sequence {
+        let decoded = reader.xor_value(previous).expect("decode xor value");
+        assert_eq!(decoded, expected);
+        previous = decoded;
+    }
+    assert!(reader.is_done());
+}
+
+#[test]
+fn dechunks_response_bodies() {
+    let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    assert_eq!(dechunk(body), b"hello world");
+}
+
+#[test]
+fn prune_deletes_files_at_retention_age() {
+    let dir = temp_log_dir();
+    for name in [
+        "metrics-2026-01-10.mlog",
+        "metrics-2026-01-10.idx",
+        "metrics-2026-01-04.mlog",
+        "metrics-2026-01-03.mlog",
+        "metrics-2026-01-03.idx",
+        "metrics-2026-01-03.runs",
+        "model-2026-01-03.log",
+        "model-2026-01-09.log",
+        "notes.txt",
+        "metrics-bad.mlog",
+    ] {
+        std::fs::write(dir.join(name), "x").expect("write fixture");
+    }
+    prune_old_logs(&dir, "2026-01-10");
+    // Today plus the previous six days are kept (7 daily files).
+    assert!(dir.join("metrics-2026-01-10.mlog").exists());
+    assert!(dir.join("metrics-2026-01-04.mlog").exists());
+    assert!(dir.join("model-2026-01-09.log").exists());
+    assert!(!dir.join("metrics-2026-01-03.mlog").exists());
+    assert!(!dir.join("metrics-2026-01-03.idx").exists());
+    assert!(!dir.join("metrics-2026-01-03.runs").exists());
+    assert!(!dir.join("model-2026-01-03.log").exists());
+    assert!(dir.join("notes.txt").exists());
+    assert!(dir.join("metrics-bad.mlog").exists());
+    std::fs::remove_dir_all(&dir).expect("remove temp log dir");
+}
+
+#[tokio::test]
+async fn writer_reader_round_trip_across_days_and_runs() {
+    let dir = temp_log_dir();
+    let mut writer = DailyBinaryWriter::new(dir.clone());
+    let run_a = uuid::Uuid::new_v4().to_string();
+    let run_b = uuid::Uuid::new_v4().to_string();
+    let mut first = vec![None; SELECTED_METRICS.len()];
+    first[0] = Some(100.0);
+    first[3] = Some(50.0);
+    writer
+        .append(&sample(0, &run_a, "preset-a", first.clone()))
+        .await
+        .expect("append first sample");
+    let mut second = first.clone();
+    second[0] = Some(200.0);
+    second[3] = Some(75.5);
+    writer
+        .append(&sample(60_000, &run_a, "preset-a", second))
+        .await
+        .expect("append second sample");
+    let mut third = vec![None; SELECTED_METRICS.len()];
+    third[0] = Some(10.0);
+    writer
+        .append(&sample(86_400_000, &run_b, "preset-b", third))
+        .await
+        .expect("append next day sample");
+
+    assert!(dir.join("metrics-1970-01-01.mlog").exists());
+    assert!(dir.join("metrics-1970-01-01.idx").exists());
+    assert!(dir.join("metrics-1970-01-01.runs").exists());
+    assert!(dir.join("metrics-1970-01-02.mlog").exists());
+
+    let all = read_recent_samples(&dir, 10, None);
+    assert_eq!(all.samples.len(), 3);
+    assert_eq!(all.samples[0].run_id, run_a);
+    assert_eq!(all.samples[0].preset_name, "preset-a");
+    assert_eq!(all.samples[0].values[0], Some(100.0));
+    assert_eq!(all.samples[1].values[3], Some(75.5));
+    assert_eq!(all.samples[1].values[1], None);
+    assert_eq!(all.samples[2].run_id, run_b);
+    assert_eq!(all.samples[2].preset_name, "preset-b");
+
+    let latest_two = read_recent_samples(&dir, 2, None);
+    assert_eq!(latest_two.samples.len(), 2);
+    assert_eq!(latest_two.samples[0].values[0], Some(200.0));
+    assert_eq!(latest_two.samples[1].values[0], Some(10.0));
+
+    let filtered = read_recent_samples(&dir, 10, Some(&run_a));
+    assert_eq!(filtered.samples.len(), 2);
+    assert!(filtered.samples.iter().all(|s| s.run_id == run_a));
+    std::fs::remove_dir_all(&dir).expect("remove temp log dir");
+}
+
+#[tokio::test]
+async fn reader_seeks_from_checkpoints_for_latest_rows() {
+    let dir = temp_log_dir();
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut writer = DailyBinaryWriter::new(dir.clone());
+    for index in 0..600i64 {
+        let mut values = vec![None; SELECTED_METRICS.len()];
+        values[3] = Some(index as f64);
+        writer
+            .append(&sample(index * 1_000, &run_id, "preset", values))
+            .await
+            .expect("append sample");
+    }
+    let idx_len = std::fs::metadata(dir.join("metrics-1970-01-01.idx"))
+        .expect("read idx metadata")
+        .len();
+    assert!(idx_len >= 3 * IDX_ENTRY_SIZE as u64);
+
+    let latest = read_recent_samples(&dir, 10, None);
+    assert_eq!(latest.samples.len(), 10);
+    assert_eq!(latest.samples[0].values[3], Some(590.0));
+    assert_eq!(latest.samples[9].values[3], Some(599.0));
+
+    let spanning = read_recent_samples(&dir, 300, None);
+    assert_eq!(spanning.samples.len(), 300);
+    assert_eq!(spanning.samples[0].values[3], Some(300.0));
+    assert_eq!(spanning.samples[299].values[3], Some(599.0));
+    std::fs::remove_dir_all(&dir).expect("remove temp log dir");
+}
+
+#[test]
+fn parses_export_timestamp_params() {
+    // 2023-11-14T22:13:20Z is unix 1700000000 seconds.
+    assert_eq!(
+        parse_timestamp_param("1700000000123"),
+        Some(1_700_000_000_123)
+    );
+    assert_eq!(parse_timestamp_param("2023-11-14"), Some(1_699_920_000_000));
+    assert_eq!(
+        parse_timestamp_param("2023-11-14T22:13"),
+        Some(1_699_999_980_000)
+    );
+    assert_eq!(
+        parse_timestamp_param("2023-11-14T22:13:20.123Z"),
+        Some(1_700_000_000_123)
+    );
+    assert_eq!(
+        parse_timestamp_param("2023-11-15T00:13:20+02:00"),
+        Some(1_700_000_000_000)
+    );
+    assert_eq!(parse_timestamp_param("2023-02-31"), None);
+    assert_eq!(parse_timestamp_param("2023-11-14T25:00"), None);
+    assert_eq!(parse_timestamp_param("garbage"), None);
+    assert_eq!(parse_timestamp_param(""), None);
+    assert!(is_date_only_param("2023-11-14"));
+    assert!(!is_date_only_param("2023-11-14T22:13"));
+}
+
+#[test]
+fn csv_export_quotes_and_leaves_missing_empty() {
+    let mut sample = sample(
+        0,
+        "run-1",
+        "preset, \"x\"",
+        vec![None; SELECTED_METRICS.len()],
+    );
+    sample.values[0] = Some(1234.0);
+    let csv = export_samples_csv(&[MetricSample {
+        timestamp: format_timestamp_ms(sample.timestamp_ms),
+        run_id: sample.run_id.clone(),
+        preset_name: sample.preset_name.clone(),
+        values: sample.values.clone(),
+    }]);
+    let mut lines = csv.lines();
+    assert!(
+        lines
+            .next()
+            .expect("header")
+            .starts_with("timestamp,run_id,preset_name,prompt_tokens_total,")
+    );
+    let row = lines.next().expect("row");
+    assert!(row.contains("\"preset, \"\"x\"\"\""), "row was: {row}");
+    assert!(
+        row.ends_with("1234") || row.contains(",1234,"),
+        "row was: {row}"
+    );
+    assert!(row.ends_with(','));
+}
+
+#[tokio::test]
+async fn range_reads_filter_by_time_and_run() {
+    let dir = temp_log_dir();
+    let run_a = uuid::Uuid::new_v4().to_string();
+    let run_b = uuid::Uuid::new_v4().to_string();
+    let mut writer = DailyBinaryWriter::new(dir.clone());
+    for (index, run) in [(0i64, &run_a), (60_000, &run_a), (120_000, &run_b)] {
+        let mut values = vec![None; SELECTED_METRICS.len()];
+        values[0] = Some(index as f64);
+        writer
+            .append(&sample(index, run, "preset", values))
+            .await
+            .expect("append sample");
+    }
+    let in_window = read_range_samples(&dir, Some(60_000), Some(120_000), None);
+    assert_eq!(in_window.len(), 2);
+    assert_eq!(in_window[0].values[0], Some(60_000.0));
+    let only_b = read_range_samples(&dir, None, None, Some(&run_b));
+    assert_eq!(only_b.len(), 1);
+    assert_eq!(only_b[0].run_id, run_b);
+    let empty = read_range_samples(&dir, Some(1), Some(2), None);
+    assert!(empty.is_empty());
+    std::fs::remove_dir_all(&dir).expect("remove temp log dir");
+}
+
+#[tokio::test]
+async fn torn_tail_record_is_truncated_on_reopen() {
+    let dir = temp_log_dir();
+    let run_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut writer = DailyBinaryWriter::new(dir.clone());
+        for index in 0..3i64 {
+            let mut values = vec![None; SELECTED_METRICS.len()];
+            values[0] = Some(index as f64);
+            writer
+                .append(&sample(index * 1_000, &run_id, "preset", values))
+                .await
+                .expect("append sample");
+        }
+    }
+    // Simulate a half written record from a crash mid append.
+    use std::io::Write as _;
+    let log_path = dir.join("metrics-1970-01-01.mlog");
+    let garbage = frame_record(&[RECORD_SAMPLE, 0x01, 0x02]);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .expect("open log for garbage")
+        .write_all(&garbage[..garbage.len() - 2])
+        .expect("append torn record");
+    let before = read_recent_samples(&dir, 10, None);
+    assert_eq!(before.samples.len(), 3);
+
+    let mut writer = DailyBinaryWriter::new(dir.clone());
+    let mut values = vec![None; SELECTED_METRICS.len()];
+    values[0] = Some(99.0);
+    writer
+        .append(&sample(3_000, &run_id, "preset", values))
+        .await
+        .expect("append after torn tail");
+    let after = read_recent_samples(&dir, 10, None);
+    assert_eq!(after.samples.len(), 4);
+    assert_eq!(after.samples[3].values[0], Some(99.0));
+    std::fs::remove_dir_all(&dir).expect("remove temp log dir");
+}

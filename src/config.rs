@@ -19,6 +19,7 @@ pub struct AppConfig {
     llama_port: u16,
     llama_cache_dir: String,
     metrics_interval_secs: u64,
+    verbose: bool,
 }
 
 impl AppConfig {
@@ -34,6 +35,10 @@ impl AppConfig {
             "LLM_DASHBOARD_METRICS_INTERVAL",
             DEFAULT_METRICS_INTERVAL_SECS.to_string(),
         )?)?;
+        let verbose = parse_bool_value(
+            "LLM_DASHBOARD_VERBOSE",
+            &env_or("LLM_DASHBOARD_VERBOSE", String::new())?,
+        )?;
 
         Ok(Self {
             interface,
@@ -42,6 +47,7 @@ impl AppConfig {
             llama_port,
             llama_cache_dir,
             metrics_interval_secs,
+            verbose,
         })
     }
 
@@ -85,6 +91,12 @@ impl AppConfig {
                     let value = next_value(args, &mut i, &flag, inline_value)?;
                     self.metrics_interval_secs = parse_metrics_interval(&value)?;
                 }
+                "-v" | "--verbose" => {
+                    self.verbose = match &inline_value {
+                        Some(value) => parse_bool_value("--verbose", value)?,
+                        None => true,
+                    };
+                }
                 _ => return Err(format!("unknown argument: {arg}").into()),
             }
             i += 1;
@@ -110,6 +122,23 @@ impl AppConfig {
 
     pub fn metrics_interval(&self) -> Duration {
         Duration::from_secs(self.metrics_interval_secs)
+    }
+
+    /// Echo model stdout and stderr to the dashboard terminal too.
+    /// Output always goes to the daily model log and the dashboard UI
+    /// panel. This only controls the extra terminal copy.
+    pub fn verbose(&self) -> bool {
+        self.verbose
+    }
+}
+
+fn parse_bool_value(label: &str, value: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        _ => Err(
+            format!("invalid boolean value for {label}: {value:?} (expected true or false)").into(),
+        ),
     }
 }
 
@@ -174,6 +203,7 @@ pub fn write_usage<W: Write>(out: &mut W) -> io::Result<()> {
          \x20     --llama-port <PORT>  Port llama-server listens on (default: {DEFAULT_LLAMA_PORT}) [env: LLM_DASHBOARD_LLAMA_PORT]\n\
          \x20     --llama-cache <DIR>  Model cache directory passed to llama-server as LLAMA_CACHE (default: inherit) [env: LLM_DASHBOARD_LLAMA_CACHE]\n\
          \x20     --metrics-interval <SECS>  Scrape llama-server /metrics every SECS seconds while a preset runs (default: {DEFAULT_METRICS_INTERVAL_SECS}) [env: LLM_DASHBOARD_METRICS_INTERVAL]\n\
+         \x20 -v, --verbose          Echo model stdout/stderr to the dashboard terminal too (default: false) [env: LLM_DASHBOARD_VERBOSE]\n\
          \x20 -h, --help               Print this help and exit\n\
          \n\
          Command-line values take precedence over environment variables.\n"
@@ -195,3 +225,6 @@ pub fn executable_directory() -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other("executable path has no parent directory"))
 }
+
+#[cfg(test)]
+mod tests;

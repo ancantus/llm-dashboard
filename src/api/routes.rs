@@ -13,8 +13,9 @@ use uuid::Uuid;
 
 use crate::{
     config::AppConfig,
+    logging::OutputLine,
     metrics::MetricsResponse,
-    runtime::{OutputLine, RuntimeManager, RuntimeStatus},
+    runtime::{RuntimeManager, RuntimeStatus},
     storage::SqlitePool,
     storage::presets::{self, Preset, PresetInput},
 };

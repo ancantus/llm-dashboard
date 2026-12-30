@@ -1,12 +1,12 @@
+use crate::logging::{DailyTextLog, OutputBuffer, OutputLine};
 use crate::metrics;
 use crate::storage::presets::{CliParam, Preset};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -79,53 +79,6 @@ impl RuntimeStatus {
             process_id: None,
             message: Some(message),
         }
-    }
-}
-
-/// How many recent model output lines the dashboard keeps in memory
-/// for the live output panel. The daily model log on disk is the
-/// durable record. The buffer is not restored across restarts.
-const OUTPUT_BUFFER_CAPACITY: usize = 1000;
-
-/// One line of model stdout or stderr, with a sequence number that
-/// increases monotonically for the life of the process. Clients poll
-/// with the last sequence they saw to fetch only new lines.
-#[derive(Clone, Debug, Serialize)]
-pub struct OutputLine {
-    pub seq: u64,
-    pub timestamp: String,
-    pub stream: String,
-    pub text: String,
-}
-
-struct OutputBuffer {
-    lines: VecDeque<OutputLine>,
-    next_seq: u64,
-}
-
-impl OutputBuffer {
-    fn new() -> Self {
-        Self {
-            lines: VecDeque::new(),
-            // Sequence numbers start at 1 so a client polling with
-            // `after=0` receives the first line.
-            next_seq: 1,
-        }
-    }
-
-    fn push(&mut self, stream: &str, text: &str, timestamp_ms: i64) -> OutputLine {
-        let line = OutputLine {
-            seq: self.next_seq,
-            timestamp: metrics::format_timestamp_ms(timestamp_ms),
-            stream: stream.to_string(),
-            text: text.to_string(),
-        };
-        self.next_seq += 1;
-        self.lines.push_back(line.clone());
-        while self.lines.len() > OUTPUT_BUFFER_CAPACITY {
-            self.lines.pop_front();
-        }
-        line
     }
 }
 
@@ -209,6 +162,7 @@ impl RuntimeManager {
     pub fn new(
         database_url: Option<String>,
         log_dir: PathBuf,
+        verbose: bool,
     ) -> (Self, mpsc::UnboundedSender<RuntimeCommand>) {
         let status = Arc::new(RwLock::new(RuntimeStatus::stopped()));
         let output = Arc::new(Mutex::new(OutputBuffer::new()));
@@ -219,7 +173,15 @@ impl RuntimeManager {
         let database_url_clone = database_url.clone();
         let output_clone = output.clone();
         tokio::spawn(async move {
-            Self::worker(rx, status_clone, database_url_clone, log_dir, output_clone).await;
+            Self::worker(
+                rx,
+                status_clone,
+                database_url_clone,
+                log_dir,
+                output_clone,
+                verbose,
+            )
+            .await;
         });
 
         (
@@ -240,6 +202,7 @@ impl RuntimeManager {
         database_url: Option<String>,
         log_dir: PathBuf,
         output: Arc<Mutex<OutputBuffer>>,
+        verbose: bool,
     ) {
         let log_writer = Arc::new(Mutex::new(DailyTextLog::new(log_dir)));
         let mut pumps: Vec<JoinHandle<()>> = Vec::new();
@@ -260,6 +223,7 @@ impl RuntimeManager {
                 &mut pumps,
                 &log_writer,
                 &output,
+                verbose,
                 &restored,
             )
             .await
@@ -290,6 +254,7 @@ impl RuntimeManager {
                                 &mut pumps,
                                 &log_writer,
                                 &output,
+                                verbose,
                                 &persisted,
                             )
                             .await
@@ -356,6 +321,7 @@ impl RuntimeManager {
                                     &mut pumps,
                                     &log_writer,
                                     &output,
+                                    verbose,
                                     &persisted,
                                 )
                                 .await
@@ -514,6 +480,7 @@ async fn begin_start(
     pumps: &mut Vec<JoinHandle<()>>,
     log_writer: &Arc<Mutex<DailyTextLog>>,
     output: &Arc<Mutex<OutputBuffer>>,
+    verbose: bool,
     persisted: &PersistedConfig,
 ) -> Result<(), String> {
     set_status(
@@ -527,7 +494,12 @@ async fn begin_start(
     }
     drain_pumps(pumps).await;
     ensure_service(&persisted.config).await?;
-    let (child, child_pumps) = spawn_model(&persisted.config, log_writer.clone(), output.clone())?;
+    let (child, child_pumps) = spawn_model(
+        &persisted.config,
+        log_writer.clone(),
+        output.clone(),
+        verbose,
+    )?;
     *process = Some(child);
     pumps.extend(child_pumps);
     Ok(())
@@ -612,14 +584,16 @@ fn spawn_model(
     config: &PresetConfig,
     log_writer: Arc<Mutex<DailyTextLog>>,
     output: Arc<Mutex<OutputBuffer>>,
+    verbose: bool,
 ) -> Result<(tokio::process::Child, Vec<JoinHandle<()>>), String> {
     use tokio::process::Command;
 
     // `llama` is expected on PATH. The background service owns host/port;
     // this process registers the model and holds its log stream. A missing
     // model is downloaded by llama.cpp into LLAMA_CACHE. Stdout and stderr
-    // are piped to pump tasks that echo them to the dashboard terminal
-    // and append them to the daily model log.
+    // are piped to pump tasks that append them to the daily model log
+    // and the in memory output buffer. Verbose mode also echoes them
+    // to the dashboard terminal.
     let mut cmd = Command::new("llama");
     cmd.arg("serve");
     if !config.model.is_empty() {
@@ -663,22 +637,28 @@ fn spawn_model(
             "stdout",
             log_writer.clone(),
             output.clone(),
+            verbose,
         ));
     }
     if let Some(stderr) = child.stderr.take() {
-        pumps.push(spawn_log_pump(stderr, "stderr", log_writer, output));
+        pumps.push(spawn_log_pump(
+            stderr, "stderr", log_writer, output, verbose,
+        ));
     }
     Ok((child, pumps))
 }
 
-/// Copies one child output stream line by line to the dashboard terminal,
-/// the in memory output buffer behind the live output panel, and the
-/// daily model log, so the child never blocks on a full pipe.
+/// Copies one child output stream line by line to the in memory
+/// output buffer behind the live output panel and to the daily model
+/// log, so the child never blocks on a full pipe. In verbose mode the
+/// line also goes to the dashboard terminal. Normal runs stay quiet
+/// on the terminal.
 fn spawn_log_pump<R>(
     reader: R,
     stream: &'static str,
     log_writer: Arc<Mutex<DailyTextLog>>,
     output: Arc<Mutex<OutputBuffer>>,
+    verbose: bool,
 ) -> JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -686,9 +666,9 @@ where
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if stream == "stderr" {
+            if verbose && stream == "stderr" {
                 eprintln!("{line}");
-            } else {
+            } else if verbose {
                 println!("{line}");
             }
             let timestamp_ms = metrics::now_unix_ms();
@@ -702,67 +682,6 @@ where
                 .await;
         }
     })
-}
-
-/// Appends model output to `model-<date>.log` in the log directory,
-/// rotating the file when the UTC date changes and pruning old files.
-struct DailyTextLog {
-    dir: PathBuf,
-    date: Option<String>,
-    file: Option<tokio::fs::File>,
-}
-
-impl DailyTextLog {
-    fn new(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            date: None,
-            file: None,
-        }
-    }
-
-    async fn write_line(&mut self, stream: &str, line: &str, timestamp_ms: i64) {
-        if line.trim().is_empty() {
-            return;
-        }
-        let today = metrics::date_string_ms(timestamp_ms);
-        if self.date.as_deref() != Some(today.as_str()) {
-            metrics::prune_old_logs(&self.dir, &today);
-            self.date = Some(today.clone());
-            self.file = None;
-            if let Err(error) = tokio::fs::create_dir_all(&self.dir).await {
-                eprintln!(
-                    "failed to create log directory {}: {error}",
-                    self.dir.display()
-                );
-                return;
-            }
-            let path = self.dir.join(metrics::model_log_filename(&today));
-            match tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .await
-            {
-                Ok(file) => self.file = Some(file),
-                Err(error) => {
-                    eprintln!("failed to open model log {}: {error}", path.display());
-                    return;
-                }
-            }
-        }
-        if let Some(file) = self.file.as_mut() {
-            let text = format!(
-                "{} [{stream}] {line}\n",
-                metrics::format_timestamp_ms(timestamp_ms)
-            );
-            if let Err(error) = file.write_all(text.as_bytes()).await {
-                eprintln!("failed to write model log: {error}");
-            } else if let Err(error) = file.flush().await {
-                eprintln!("failed to flush model log: {error}");
-            }
-        }
-    }
 }
 
 async fn llama_healthy(host: &str, port: u16) -> bool {
@@ -805,14 +724,7 @@ impl RuntimeManager {
     /// `after`, oldest first. When `after` predates the retained
     /// buffer, every retained line is returned.
     pub async fn output_after(&self, after: u64) -> Vec<OutputLine> {
-        self.output
-            .lock()
-            .await
-            .lines
-            .iter()
-            .filter(|line| line.seq > after)
-            .cloned()
-            .collect()
+        self.output.lock().await.lines_after(after)
     }
 
     pub fn send_start(
@@ -843,27 +755,7 @@ impl RuntimeManager {
 
 impl Default for RuntimeManager {
     fn default() -> Self {
-        let (manager, _) = Self::new(None, std::env::temp_dir().join("llm-dashboard-logs"));
+        let (manager, _) = Self::new(None, std::env::temp_dir().join("llm-dashboard-logs"), false);
         manager
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_buffer_assigns_sequences_and_evicts_oldest() {
-        let mut buffer = OutputBuffer::new();
-        for index in 0..(OUTPUT_BUFFER_CAPACITY + 5) {
-            buffer.push("stdout", &format!("line {index}"), index as i64);
-        }
-        assert_eq!(buffer.lines.len(), OUTPUT_BUFFER_CAPACITY);
-        let first = buffer.lines.front().expect("buffer keeps newest lines");
-        assert_eq!(first.seq, 6);
-        assert_eq!(first.text, "line 5");
-        assert_eq!(first.timestamp, "1970-01-01T00:00:00.005Z");
-        let last = buffer.lines.back().expect("buffer has a last line");
-        assert_eq!(last.seq, (OUTPUT_BUFFER_CAPACITY + 5) as u64);
     }
 }

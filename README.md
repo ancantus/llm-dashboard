@@ -16,6 +16,7 @@ Run `llm-dashboard --help` for all options. Host-level settings can be passed as
 - `--llama-port` / `LLM_DASHBOARD_LLAMA_PORT` — port `llama serve` listens on (default `11434`).
 - `--llama-cache` / `LLM_DASHBOARD_LLAMA_CACHE` — model cache directory passed to `llama serve` as `LLAMA_CACHE` (default: inherit the dashboard environment).
 - `--metrics-interval` / `LLM_DASHBOARD_METRICS_INTERVAL` — seconds between scrapes of the llama.cpp `/metrics` endpoint while a preset runs (default `60`).
+- `--verbose` / `-v` / `LLM_DASHBOARD_VERBOSE` — also echo model stdout and stderr to the dashboard terminal. Without it, model output goes only to the daily model log and the dashboard output panel (default false).
 
 The app serves a starter Leptos dashboard at `/`. Its controls are placeholders. The current API routes are:
 
@@ -28,7 +29,7 @@ The app serves a starter Leptos dashboard at `/`. Its controls are placeholders.
 
 The database is created beside the executable as `llm-dashboard.sqlite3`. SQL migrations are embedded in the executable and applied at startup.
 
-While a preset runs, the dashboard passes `--metrics` to `llama serve` if the preset does not already set it, scrapes `/metrics` at the configured interval, and appends samples to a daily binary log in the `logs` directory beside the executable. Each day has a `metrics-<date>.mlog` data file, a `metrics-<date>.idx` checkpoint index used to seek by time instead of scanning the whole file, and a `metrics-<date>.runs` run dictionary. Values are stored as deltas against the previous sample of the same run. Day files older than seven days are deleted. Model stdout and stderr lines are appended to `model-<date>.log` in the same directory, tagged `[stdout]` or `[stderr]`, and still echoed to the dashboard terminal. Timestamps in the logs are UTC.
+While a preset runs, the dashboard passes `--metrics` to `llama serve` if the preset does not already set it, scrapes `/metrics` at the configured interval, and appends samples to a daily binary log in the `logs` directory beside the executable. Each day has a `metrics-<date>.mlog` data file, a `metrics-<date>.idx` checkpoint index used to seek by time instead of scanning the whole file, and a `metrics-<date>.runs` run dictionary. Values are stored as deltas against the previous sample of the same run. Day files older than seven days are deleted. Model stdout and stderr lines are appended to `model-<date>.log` in the same directory, tagged `[stdout]` or `[stderr]`. They are echoed to the dashboard terminal only with `--verbose`. Timestamps in the logs are UTC.
 
 ## Continuous integration
 
