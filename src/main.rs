@@ -11,7 +11,17 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let config = config::AppConfig::from_env()?;
+    let mut config = config::AppConfig::from_env()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match config.apply_cli_args(&args) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("error: {error}\n");
+            let _ = config::write_usage(&mut std::io::stderr().lock());
+            std::process::exit(2);
+        }
+    }
     let database_path = storage::database_path()?;
     let database = storage::connect(database_path.clone()).await?;
     let (runtime_manager, _command_tx) =
@@ -19,9 +29,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(config.listen_address()).await?;
     let app = api::router(database, runtime_manager, &config);
 
+    let cache_suffix = if config.llama_cache_dir().is_empty() {
+        String::new()
+    } else {
+        format!(" · cache {}", config.llama_cache_dir())
+    };
     println!(
-        "llm-dashboard listening on http://{}/",
-        listener.local_addr()?
+        "llm-dashboard listening on http://{}/ (llama serve on {}:{}{})",
+        listener.local_addr()?,
+        config.llama_host(),
+        config.llama_port(),
+        cache_suffix
     );
     axum::serve(listener, app).await?;
     Ok(())

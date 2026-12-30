@@ -8,7 +8,12 @@ The project is an Axum server scaffold for managing local `llama-server` runs. I
 cargo run
 ```
 
-Set `LLM_DASHBOARD_PORT` to change the listening port. The server still binds to localhost.
+Run `llm-dashboard --help` for all options. Host-level settings can be passed as CLI flags (which take precedence) or environment variables:
+
+- `--port` / `LLM_DASHBOARD_PORT` — dashboard listen port (default `3000`). The server still binds to localhost.
+- `--llama-host` / `LLM_DASHBOARD_LLAMA_HOST` — host `llama serve` binds on (default `0.0.0.0`).
+- `--llama-port` / `LLM_DASHBOARD_LLAMA_PORT` — port `llama serve` listens on (default `11434`).
+- `--llama-cache` / `LLM_DASHBOARD_LLAMA_CACHE` — model cache directory passed to `llama serve` as `LLAMA_CACHE` (default: inherit the dashboard environment).
 
 The app serves a starter Leptos dashboard at `/`. Its controls are placeholders. The current API routes are:
 
