@@ -89,6 +89,7 @@ pub struct RuntimeManager {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresetConfig {
+    pub alias: String,
     pub model: String,
     pub cache_dir: String,
     pub host: String,
@@ -97,6 +98,11 @@ pub struct PresetConfig {
     pub parallelism: i32,
     pub threads: Option<i32>,
     pub gpu_layers: GpuLayers,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub max_tokens: i32,
+    pub repeat_penalty: f32,
     pub environment_variables: Vec<EnvironmentVariable>,
 }
 
@@ -109,6 +115,7 @@ pub struct EnvironmentVariable {
 impl From<&Preset> for PresetConfig {
     fn from(preset: &Preset) -> Self {
         PresetConfig {
+            alias: preset.name.clone(),
             model: preset.model.clone(),
             cache_dir: preset.cache_dir.clone(),
             host: preset.server_settings.host.clone(),
@@ -117,6 +124,11 @@ impl From<&Preset> for PresetConfig {
             parallelism: preset.server_settings.parallelism,
             threads: preset.server_settings.threads.map(|t| t as i32),
             gpu_layers: preset.server_settings.gpu_layers.clone(),
+            temperature: preset.api_defaults.temperature,
+            top_p: preset.api_defaults.top_p,
+            top_k: preset.api_defaults.top_k,
+            max_tokens: preset.api_defaults.max_tokens,
+            repeat_penalty: preset.api_defaults.repeat_penalty,
             environment_variables: preset
                 .environment_variables
                 .iter()
@@ -134,7 +146,7 @@ pub enum RuntimeCommand {
     Start {
         preset_id: String,
         run_id: String,
-        config: PresetConfig,
+        config: Box<PresetConfig>,
     },
     Stop,
 }
@@ -471,8 +483,19 @@ fn launch_process_from_config(config: &PresetConfig) -> Result<std::process::Chi
     if !config.model.is_empty() {
         cmd.arg("-hf").arg(&config.model);
     }
+    if !config.alias.is_empty() {
+        cmd.arg("--alias").arg(&config.alias);
+    }
     cmd.arg("--host").arg(&config.host);
     cmd.arg("--port").arg(config.port.to_string());
+    cmd.arg("--temp").arg(config.temperature.to_string());
+    cmd.arg("--top-k").arg(config.top_k.to_string());
+    cmd.arg("--top-p").arg(config.top_p.to_string());
+    cmd.arg("--repeat-penalty")
+        .arg(config.repeat_penalty.to_string());
+    if config.max_tokens >= 0 {
+        cmd.arg("--predict").arg(config.max_tokens.to_string());
+    }
 
     if config.context_size > 0 {
         cmd.arg("--ctx-size").arg(config.context_size.to_string());
@@ -525,7 +548,7 @@ impl RuntimeManager {
             .send(RuntimeCommand::Start {
                 preset_id,
                 run_id,
-                config,
+                config: Box::new(config),
             })
             .map_err(|e| format!("Failed to send start command: {}", e))
     }

@@ -11,7 +11,7 @@ Anyone on the user's Tailscale tailnet can control the dashboard. The recommende
 ## Runtime and presets
 
 - Manage `llama-server` as a child process.
-- Allow multiple named presets. Each preset stores all launch configuration needed for a run, including the model spec passed to llama.cpp (e.g. `-hf repo:quant`), the llama.cpp cache directory (`LLAMA_CACHE`; llama.cpp downloads the model there if missing), launch arguments, environment variables, and API defaults such as context size and GPU layers. The `llama` executable is expected to be on `PATH`; it is not part of a preset.
+- Allow multiple named presets. The preset name is passed to llama.cpp as `--alias`, so API clients select the preset by name. Each preset stores all launch configuration needed for a run, including the model spec passed to llama.cpp (e.g. `-hf repo:quant`), the llama.cpp cache directory (`LLAMA_CACHE`; llama.cpp downloads the model there if missing), launch arguments, environment variables, and API generation defaults. Generation defaults are pre-filled with llama.cpp's own defaults (temperature 0.8, top-k 40, top-p 0.95, repeat penalty 1.0, no token limit) and are passed to llama-server as sampling flags; per-request API parameters still take precedence. The `llama` executable is expected to be on `PATH`; it is not part of a preset.
 - Only one preset runs at a time. Starting another preset stops the current process before launching the selected preset.
 - Report launch errors, process exit, and stop status in the UI and API.
 - Provide a stop operation that shuts down the active configuration.
