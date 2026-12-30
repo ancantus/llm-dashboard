@@ -244,9 +244,31 @@ fn Dashboard(
         .iter()
         .map(|spec| (spec.name, spec.description))
         .collect();
+    let param_kinds: std::collections::BTreeMap<&str, &str> = crate::catalog::CLI_PARAMS
+        .iter()
+        .map(|spec| {
+            let kind = match spec.kind {
+                crate::catalog::ParamKind::NoValue => "none",
+                crate::catalog::ParamKind::Integer => "integer",
+                crate::catalog::ParamKind::Float => "float",
+                crate::catalog::ParamKind::Text => "text",
+                crate::catalog::ParamKind::Choice(_) => "choice",
+            };
+            (spec.flag, kind)
+        })
+        .collect();
+    let param_choices: std::collections::BTreeMap<&str, &[&str]> = crate::catalog::CLI_PARAMS
+        .iter()
+        .filter_map(|spec| match spec.kind {
+            crate::catalog::ParamKind::Choice(choices) => Some((spec.flag, choices)),
+            _ => None,
+        })
+        .collect();
     let catalogs_js = format!(
-        "const PARAM_DESCRIPTIONS = {}; const ENV_DESCRIPTIONS = {};",
+        "const PARAM_DESCRIPTIONS = {}; const PARAM_KINDS = {}; const PARAM_CHOICES = {}; const ENV_DESCRIPTIONS = {};",
         serde_json::to_string(&param_descriptions).unwrap_or_else(|_| "{}".to_string()),
+        serde_json::to_string(&param_kinds).unwrap_or_else(|_| "{}".to_string()),
+        serde_json::to_string(&param_choices).unwrap_or_else(|_| "{}".to_string()),
         serde_json::to_string(&env_descriptions).unwrap_or_else(|_| "{}".to_string()),
     );
     let preset_rows = presets.iter().map(|preset| {
@@ -373,7 +395,7 @@ fn Dashboard(
                 function addEnvironmentRow(name = '', value = '') {
                     const row = document.createElement('div');
                     row.className = 'environment-row';
-                    row.innerHTML = '<label>Variable name<input class="env-name" list="llama-env-options" required><small class="env-help"></small></label><label>Value<input class="env-value"></label><button type="button" class="danger" aria-label="Remove environment variable">Remove</button>';
+                    row.innerHTML = '<label>Variable name<input class="env-name" list="llama-env-options" required></label><label>Value<input class="env-value"></label><button type="button" class="danger" aria-label="Remove environment variable">Remove</button><small class="env-help"></small>';
                     row.querySelector('.env-name').value = name;
                     refreshEnvHelp(row);
                     row.querySelector('.env-value').value = value;
@@ -383,7 +405,7 @@ fn Dashboard(
                 function addCliRow(flag = '', value = '') {
                     const row = document.createElement('div');
                     row.className = 'cli-row';
-                    row.innerHTML = '<label>Parameter<input class="cli-flag" list="llama-arg-options" required placeholder="--ctx-size"><small class="cli-help"></small></label><label>Value<input class="cli-value" placeholder="Blank for flags without a value"></label><button type="button" class="danger" aria-label="Remove parameter">Remove</button>';
+                    row.innerHTML = '<label>Parameter<input class="cli-flag" list="llama-arg-options" required placeholder="--ctx-size"></label><label>Value<input class="cli-value" placeholder="Blank for flags without a value"></label><button type="button" class="danger" aria-label="Remove parameter">Remove</button><small class="cli-help"></small>';
                     row.querySelector('.cli-flag').value = flag;
                     refreshParamHelp(row);
                     row.querySelector('.cli-value').value = value;
@@ -391,23 +413,60 @@ fn Dashboard(
                     document.getElementById('cli-rows').append(row);
                 }
                 function refreshParamHelp(row) {
-                    const flag = row.querySelector('.cli-flag').value.trim();
+                    const flagInput = row.querySelector('.cli-flag');
+                    const valueInput = row.querySelector('.cli-value');
                     const help = row.querySelector('.cli-help');
-                    const description = PARAM_DESCRIPTIONS[flag];
-                    help.textContent = description ?? (flag ? 'Unknown parameter' : '');
+                    const flag = flagInput.value.trim();
+                    const kind = PARAM_KINDS[flag];
+                    valueInput.disabled = kind === 'none';
+                    if (kind === 'none') valueInput.value = '';
+                    flagInput.classList.toggle('invalid', flag !== '' && kind === undefined);
+                    let invalidMessage = '';
+                    if (kind && kind !== 'none') {
+                        const value = valueInput.value.trim();
+                        if (value !== '') {
+                            if (kind === 'integer' && !/^-?\d+$/.test(value)) invalidMessage = `${flag} expects an integer value`;
+                            else if (kind === 'float' && !/^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(value)) invalidMessage = `${flag} expects a numeric value`;
+                            else if (kind === 'choice' && !(PARAM_CHOICES[flag] ?? []).includes(value)) invalidMessage = `${flag} must be one of: ${(PARAM_CHOICES[flag] ?? []).join(', ')}`;
+                        }
+                    }
+                    valueInput.classList.toggle('invalid', invalidMessage !== '');
+                    help.classList.toggle('error', invalidMessage !== '');
+                    help.textContent = invalidMessage || PARAM_DESCRIPTIONS[flag] || (flag ? 'Unknown parameter' : '');
                 }
                 function refreshEnvHelp(row) {
-                    const name = row.querySelector('.env-name').value.trim();
+                    const nameInput = row.querySelector('.env-name');
                     const help = row.querySelector('.env-help');
+                    const name = nameInput.value.trim();
                     const description = ENV_DESCRIPTIONS[name];
+                    nameInput.classList.toggle('invalid', name !== '' && description === undefined);
                     help.textContent = description ?? (name ? 'Unknown variable' : '');
                 }
                 document.addEventListener('input', event => {
-                    if (event.target.classList.contains('cli-flag')) refreshParamHelp(event.target.closest('.cli-row'));
+                    if (event.target.classList.contains('cli-flag') || event.target.classList.contains('cli-value')) refreshParamHelp(event.target.closest('.cli-row'));
                     if (event.target.classList.contains('env-name')) refreshEnvHelp(event.target.closest('.environment-row'));
                 });
+                function validateRows() {
+                    for (const row of document.querySelectorAll('#cli-rows .cli-row')) {
+                        refreshParamHelp(row);
+                        const flag = row.querySelector('.cli-flag').value.trim();
+                        if (!flag) return 'Parameter name must not be empty';
+                        if (row.querySelector('.cli-flag').classList.contains('invalid')) return `Unknown parameter: ${flag}`;
+                        if (row.querySelector('.cli-value').classList.contains('invalid')) return row.querySelector('.cli-help').textContent;
+                        if (PARAM_KINDS[flag] !== 'none' && !row.querySelector('.cli-value').value.trim()) return `${flag} requires a value`;
+                    }
+                    for (const row of document.querySelectorAll('#environment-rows .environment-row')) {
+                        refreshEnvHelp(row);
+                        const name = row.querySelector('.env-name').value.trim();
+                        if (!name) return 'Environment variable name must not be empty';
+                        if (row.querySelector('.env-name').classList.contains('invalid')) return `Unknown variable: ${name}`;
+                    }
+                    return null;
+                }
                 async function savePreset(event) {
                     event.preventDefault();
+                    const rowError = validateRows();
+                    if (rowError) { alert(`Could not save preset: ${rowError}`); return false; }
                     const form = event.currentTarget;
                     const data = new FormData(form);
                     const environment_variables = [...document.querySelectorAll('#environment-rows .environment-row')].map(row => ({ name: row.querySelector('.env-name').value, value: row.querySelector('.env-value').value }));
@@ -546,7 +605,10 @@ const STYLES: &str = r#"
     fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; grid-column: 1 / -1; min-width: 0; padding: 14px; border: 1px solid #303b35; border-radius: 8px; }
     #environment-rows, #cli-rows { display: grid; gap: 8px; grid-column: 1 / -1; }
     .environment-row, .cli-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; }
-    .cli-help:empty, .env-help:empty { display: none; }
+    .cli-help, .env-help { grid-column: 1 / -1; }
+    .cli-help.error, .env-help.error { color: #e06c73; }
+    input.invalid { border-color: #e06c73; }
+    input:disabled { opacity: .45; }
     legend { padding: 0 6px; color: #d6dfda; font-size: 13px; font-weight: 700; }
     label { display: grid; gap: 6px; color: #aebbb4; font-size: 12px; }
     input, textarea, select { width: 100%; padding: 9px; border: 1px solid #39443f; border-radius: 6px; background: #101513; color: #edf1ef; font: inherit; }
