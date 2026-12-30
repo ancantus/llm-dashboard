@@ -61,6 +61,7 @@ pub struct ServerSettings {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "mode", content = "count", rename_all = "snake_case")]
+#[derive(PartialEq)]
 pub enum GpuLayers {
     Auto,
     All,

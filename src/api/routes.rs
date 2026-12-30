@@ -3,70 +3,95 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::Html,
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use leptos::{prelude::*, tachys::view::RenderHtml};
+use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::{
-    runtime::RuntimeStatus,
+    runtime::{RuntimeManager, RuntimeStatus},
     storage::SqlitePool,
     storage::presets::{self, GpuLayers, Preset, PresetInput},
 };
 
-pub fn router(pool: SqlitePool) -> Router {
+#[derive(Clone)]
+struct AppState {
+    pool: SqlitePool,
+    runtime_manager: RuntimeManager,
+}
+
+impl AppState {
+    fn new(pool: SqlitePool, runtime_manager: RuntimeManager) -> Self {
+        Self {
+            pool,
+            runtime_manager,
+        }
+    }
+}
+
+pub fn router(pool: SqlitePool, runtime_manager: RuntimeManager) -> Router {
+    let state = AppState::new(pool, runtime_manager);
     Router::new()
-        .route("/", get(index))
         .route("/api/health", get(health))
-        .route("/api/status", get(status))
+        .route("/", get(index))
         .route("/api/presets", get(list_presets).post(create_preset))
         .route(
             "/api/presets/{id}",
             put(update_preset).delete(delete_preset),
         )
-        .with_state(pool)
+        .route("/api/runs", post(start_run))
+        .route("/api/runs/stop", post(stop_run))
+        .route("/api/status", get(status))
+        .with_state(state)
 }
 
-async fn index(State(pool): State<SqlitePool>) -> Result<Html<String>, StatusCode> {
-    let presets = presets::list(&pool)
+#[derive(Deserialize)]
+struct StartRunRequest {
+    preset_id: String,
+}
+
+async fn index(State(state): State<AppState>) -> Result<Html<String>, StatusCode> {
+    let presets = presets::list(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let page = view! { <Dashboard presets=presets/> };
     Ok(Html(page.to_html()))
 }
 
-async fn list_presets(State(pool): State<SqlitePool>) -> Result<Json<Vec<Preset>>, StatusCode> {
-    presets::list(&pool)
+async fn list_presets(State(state): State<AppState>) -> Result<Json<Vec<Preset>>, StatusCode> {
+    presets::list(&state.pool)
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn create_preset(
-    State(pool): State<SqlitePool>,
+    State(state): State<AppState>,
     Json(input): Json<PresetInput>,
 ) -> Result<(StatusCode, Json<Preset>), StatusCode> {
-    presets::create(&pool, input)
+    presets::create(&state.pool, input)
         .await
         .map(|preset| (StatusCode::CREATED, Json(preset)))
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 async fn update_preset(
-    State(pool): State<SqlitePool>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
     Json(input): Json<PresetInput>,
 ) -> Result<Json<Preset>, StatusCode> {
-    presets::update(&pool, &id, input)
+    presets::update(&state.pool, &id, input)
         .await
         .map(|preset| preset.map(Json).ok_or(StatusCode::NOT_FOUND))
         .map_err(|_| StatusCode::BAD_REQUEST)?
 }
 
 async fn delete_preset(
-    State(pool): State<SqlitePool>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    presets::delete(&pool, &id)
+    presets::delete(&state.pool, &id)
         .await
         .map(|deleted| {
             if deleted {
@@ -82,8 +107,42 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
-async fn status() -> Json<RuntimeStatus> {
-    Json(RuntimeStatus::stopped())
+async fn status(State(state): State<AppState>) -> Json<RuntimeStatus> {
+    Json(state.runtime_manager.get_status().await)
+}
+
+async fn start_run(
+    State(state): State<AppState>,
+    Json(request): Json<StartRunRequest>,
+) -> Result<Json<RuntimeStatus>, (StatusCode, String)> {
+    let preset = presets::get(&state.pool, &request.preset_id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Preset not found".to_string()))?;
+
+    let run_id = Uuid::new_v4().to_string();
+    
+    // Convert preset to PresetConfig for the command
+    use crate::runtime::PresetConfig;
+    let config: PresetConfig = (&preset).into();
+    
+    state.runtime_manager.send_start(request.preset_id.clone(), run_id.clone(), config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    // Return current status (will be updated by background worker)
+    let status = state.runtime_manager.get_status().await;
+    Ok(Json(status))
+}
+
+async fn stop_run(
+    State(state): State<AppState>,
+) -> Result<Json<RuntimeStatus>, (StatusCode, String)> {
+    state.runtime_manager.send_stop()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    // Return current status (will be updated by background worker)
+    let status = state.runtime_manager.get_status().await;
+    Ok(Json(status))
 }
 
 #[derive(serde::Serialize)]
