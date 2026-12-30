@@ -47,7 +47,7 @@ The runtime manager owns the active child process. It permits one active run, st
 
 ### Metrics collector
 
-The collector scrapes only the metric names listed in `REQUIREMENTS.md` at the configured interval (default 60 seconds). It appends raw counter samples and sampled gauge values to a framed binary log, one file per UTC day, with values stored as XOR deltas against the previous sample of the same run. A checkpoint index file beside each day log lets readers seek to a time range and decode from there. Absent metrics are recorded as unavailable through a validity bitmap. The API must not report request latency because the described endpoint does not expose latency histograms. Deriving interval rates and ratios from stored samples remains future work.
+The collector scrapes only the metric names listed in `REQUIREMENTS.md` at the configured interval (default 60 seconds). In router mode it scrapes the model instance port learned from the serve log line `listening on http://localhost:<port>`, because the service port proxies inference requests without serving model metrics. It falls back to the service port while running with no known instance port, and waits quietly while starting with none known. It appends raw counter samples and sampled gauge values to a framed binary log, one file per UTC day, with values stored as XOR deltas against the previous sample of the same run. A checkpoint index file beside each day log lets readers seek to a time range and decode from there. Absent metrics are recorded as unavailable through a validity bitmap. The API must not report request latency because the described endpoint does not expose latency histograms. Deriving interval rates and ratios from stored samples remains future work.
 
 ### Host telemetry
 

@@ -138,21 +138,25 @@ fn parse_metric(body: &str, name: &str) -> Option<f64> {
     None
 }
 
-/// Fetches `http://host:port/metrics` with a raw TCP request, following
-/// the pattern the runtime health check uses. Returns the body on a 200
-/// response and `None` on any failure.
-pub async fn fetch_metrics(host: &str, port: u16) -> Option<String> {
+/// Fetches `/metrics` from `host:port` with a raw TCP request,
+/// following the pattern the runtime health check uses. Returns the
+/// body on a 200 response. On failure the error string says what
+/// failed, such as a refused connection, a timeout, or the HTTP
+/// status the server answered with.
+pub async fn fetch_metrics(host: &str, port: u16) -> Result<String, String> {
     let connect_host = if host == "0.0.0.0" || host == "::" {
         "127.0.0.1"
     } else {
         host
     };
     let fetch = async {
-        let mut stream = TcpStream::connect((connect_host, port)).await.ok()?;
+        let mut stream = TcpStream::connect((connect_host, port))
+            .await
+            .map_err(|error| format!("connect failed: {error}"))?;
         stream
             .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
-            .ok()?;
+            .map_err(|error| format!("send failed: {error}"))?;
         let mut raw: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
@@ -161,33 +165,65 @@ pub async fn fetch_metrics(host: &str, port: u16) -> Option<String> {
                 Ok(count) => {
                     raw.extend_from_slice(&chunk[..count]);
                     if raw.len() > MAX_METRICS_BODY_BYTES {
-                        return None;
+                        return Err("response exceeded size limit".to_string());
+                    }
+                    // Do not depend on the server closing the
+                    // connection. Stop as soon as the headers say the
+                    // full body has arrived.
+                    if response_complete(&raw) {
+                        break;
                     }
                 }
-                Err(_) => return None,
+                Err(error) => return Err(format!("read failed: {error}")),
             }
         }
-        Some(raw)
+        Ok(raw)
     };
     let raw = tokio::time::timeout(Duration::from_secs(5), fetch)
         .await
-        .ok()??;
+        .map_err(|_| "timed out after 5 seconds".to_string())??;
     let text = String::from_utf8_lossy(&raw);
     let mut parts = text.splitn(2, "\r\n\r\n");
-    let head = parts.next()?;
-    let status = head.lines().next()?;
-    if status.split_whitespace().nth(1) != Some("200") {
-        return None;
+    let Some(head) = parts.next() else {
+        return Err("response had no headers".to_string());
+    };
+    let status_line = head.lines().next().unwrap_or_default();
+    let status = status_line.split_whitespace().nth(1).unwrap_or("?");
+    if status != "200" {
+        return Err(format!("HTTP status {status}"));
     }
     let body = parts.next().unwrap_or("");
     if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        Some(String::from_utf8_lossy(&dechunk(body.as_bytes())).into_owned())
+        Ok(String::from_utf8_lossy(&dechunk(body.as_bytes())).into_owned())
     } else {
-        Some(body.to_string())
+        Ok(body.to_string())
     }
+}
+
+/// True when the response headers promise a body length that has
+/// fully arrived, or a chunked body has its terminating zero chunk.
+/// Servers that ignore `Connection: close` keep the socket open, so
+/// reading to EOF alone would waste the whole timeout on each scrape.
+fn response_complete(raw: &[u8]) -> bool {
+    let Some(header_end) = find_subslice(raw, b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    let body = &raw[header_end + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    for line in head.lines() {
+        if let Some(value) = line.strip_prefix("content-length:")
+            && let Ok(expected) = value.trim().parse::<usize>()
+        {
+            return body.len() >= expected;
+        }
+    }
+    false
 }
 
 fn dechunk(body: &[u8]) -> Vec<u8> {
@@ -268,8 +304,21 @@ pub fn spawn_collector(
                 }
             };
 
-            match fetch_metrics(&llama_host, llama_port).await {
-                Some(body) => {
+            // In router mode the model server instance listens on a
+            // dynamic localhost port that the serve log line reports.
+            // The service port only proxies inference endpoints and
+            // does not answer /metrics with model counters. Fall back
+            // to the service port while the instance port is unknown
+            // in the running state, and stay quiet while starting.
+            let instance_port = runtime.instance_port().await;
+            let (scrape_host, scrape_port) = match instance_port {
+                Some(port) => ("127.0.0.1".to_string(), port),
+                None if status.state == ProcessState::Starting => continue,
+                None => (llama_host.clone(), llama_port),
+            };
+
+            match fetch_metrics(&scrape_host, scrape_port).await {
+                Ok(body) => {
                     let sample = BinarySample {
                         timestamp_ms: now_unix_ms(),
                         run_id: run_id.clone(),
@@ -281,8 +330,10 @@ pub fn spawn_collector(
                     }
                     next_attempt = Instant::now() + interval;
                 }
-                None => {
-                    eprintln!("metrics scrape of {llama_host}:{llama_port} failed; will retry");
+                Err(reason) => {
+                    eprintln!(
+                        "metrics scrape of {scrape_host}:{scrape_port} failed ({reason}); will retry"
+                    );
                     next_attempt = Instant::now() + FAILED_SCRAPE_RETRY.min(interval);
                 }
             }
