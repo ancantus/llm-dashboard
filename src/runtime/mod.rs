@@ -87,7 +87,6 @@ pub struct RuntimeManager {
     status: Arc<RwLock<RuntimeStatus>>,
     command_tx: Option<mpsc::UnboundedSender<RuntimeCommand>>,
     output: Arc<Mutex<OutputBuffer>>,
-    instance_port: Arc<Mutex<Option<u16>>>,
     #[allow(dead_code)]
     database_url: Option<String>,
     #[allow(dead_code)]
@@ -166,7 +165,6 @@ struct WorkerContext {
     log_writer: Arc<Mutex<DailyTextLog>>,
     output: Arc<Mutex<OutputBuffer>>,
     verbose: bool,
-    instance_port: Arc<Mutex<Option<u16>>>,
 }
 
 impl RuntimeManager {
@@ -177,14 +175,12 @@ impl RuntimeManager {
     ) -> (Self, mpsc::UnboundedSender<RuntimeCommand>) {
         let status = Arc::new(RwLock::new(RuntimeStatus::stopped()));
         let output = Arc::new(Mutex::new(OutputBuffer::new()));
-        let instance_port = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::unbounded_channel();
 
         // Spawn background worker with persistence and monitoring
         let status_clone = status.clone();
         let database_url_clone = database_url.clone();
         let output_clone = output.clone();
-        let instance_port_clone = instance_port.clone();
         tokio::spawn(async move {
             Self::worker(
                 rx,
@@ -193,7 +189,6 @@ impl RuntimeManager {
                 log_dir,
                 output_clone,
                 verbose,
-                instance_port_clone,
             )
             .await;
         });
@@ -203,7 +198,6 @@ impl RuntimeManager {
                 status,
                 command_tx: Some(tx.clone()),
                 output,
-                instance_port,
                 database_url,
                 monitor_interval: Duration::from_secs(10),
             },
@@ -218,7 +212,6 @@ impl RuntimeManager {
         log_dir: PathBuf,
         output: Arc<Mutex<OutputBuffer>>,
         verbose: bool,
-        instance_port: Arc<Mutex<Option<u16>>>,
     ) {
         let log_writer = Arc::new(Mutex::new(DailyTextLog::new(log_dir)));
         let ctx = WorkerContext {
@@ -226,7 +219,6 @@ impl RuntimeManager {
             log_writer: log_writer.clone(),
             output: output.clone(),
             verbose,
-            instance_port: instance_port.clone(),
         };
         let mut pumps: Vec<JoinHandle<()>> = Vec::new();
         let mut process: Option<tokio::process::Child> = None;
@@ -288,7 +280,7 @@ impl RuntimeManager {
                             restart_attempts = 0;
                             active = None;
                             set_status(&status, RuntimeStatus::stopping()).await;
-                            shutdown(&mut process, &mut pumps, &instance_port).await;
+                            shutdown(&mut process, &mut pumps).await;
                             if let Some(ref db_url) = database_url
                                 && let Err(e) = Self::clear_persisted_state(db_url).await
                             {
@@ -488,35 +480,25 @@ async fn begin_start(
         let _ = old.wait().await;
     }
     drain_pumps(pumps).await;
-    // A new spawn gets a new dynamic instance port. Clear the old
-    // value so the collector cannot scrape a dead port from the
-    // previous process while this one loads.
-    *ctx.instance_port.lock().await = None;
     ensure_service(&persisted.config).await?;
     let (child, child_pumps) = spawn_model(
         &persisted.config,
         ctx.log_writer.clone(),
         ctx.output.clone(),
         ctx.verbose,
-        ctx.instance_port.clone(),
     )?;
     *process = Some(child);
     pumps.extend(child_pumps);
     Ok(())
 }
 
-async fn shutdown(
-    process: &mut Option<tokio::process::Child>,
-    pumps: &mut Vec<JoinHandle<()>>,
-    instance_port: &Arc<Mutex<Option<u16>>>,
-) {
+async fn shutdown(process: &mut Option<tokio::process::Child>, pumps: &mut Vec<JoinHandle<()>>) {
     stop_service().await;
     if let Some(mut child) = process.take() {
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
     drain_pumps(pumps).await;
-    *instance_port.lock().await = None;
 }
 
 /// Waits briefly for output pump tasks to flush after the child exits.
@@ -590,7 +572,6 @@ fn spawn_model(
     log_writer: Arc<Mutex<DailyTextLog>>,
     output: Arc<Mutex<OutputBuffer>>,
     verbose: bool,
-    instance_port: Arc<Mutex<Option<u16>>>,
 ) -> Result<(tokio::process::Child, Vec<JoinHandle<()>>), String> {
     use tokio::process::Command;
 
@@ -644,33 +625,14 @@ fn spawn_model(
             log_writer.clone(),
             output.clone(),
             verbose,
-            instance_port.clone(),
         ));
     }
     if let Some(stderr) = child.stderr.take() {
         pumps.push(spawn_log_pump(
-            stderr,
-            "stderr",
-            log_writer,
-            output,
-            verbose,
-            instance_port,
+            stderr, "stderr", log_writer, output, verbose,
         ));
     }
     Ok((child, pumps))
-}
-
-/// Extracts the model instance port from a serve log line such as
-/// `server_on_li: listening on http://localhost:58152`. In router
-/// mode the instance server binds a dynamic localhost port and the
-/// service port on the configured host only proxies inference
-/// requests. The metrics endpoint lives on the instance port. The
-/// similar `model ... is ready on http://0.0.0.0:11434` line names
-/// the service port and deliberately does not match.
-fn parse_listening_port(line: &str) -> Option<u16> {
-    let rest = line.split_once("listening on http://")?.1;
-    let authority = rest.split('/').next().unwrap_or_default();
-    authority.rsplit(':').next()?.trim().parse().ok()
 }
 
 /// Copies one child output stream line by line to the in memory
@@ -684,7 +646,6 @@ fn spawn_log_pump<R>(
     log_writer: Arc<Mutex<DailyTextLog>>,
     output: Arc<Mutex<OutputBuffer>>,
     verbose: bool,
-    instance_port: Arc<Mutex<Option<u16>>>,
 ) -> JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -692,9 +653,6 @@ where
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(port) = parse_listening_port(&line) {
-                *instance_port.lock().await = Some(port);
-            }
             if verbose && stream == "stderr" {
                 eprintln!("{line}");
             } else if verbose {
@@ -756,13 +714,6 @@ impl RuntimeManager {
         self.output.lock().await.lines_after(after)
     }
 
-    /// The dynamic localhost port the current model instance server
-    /// reported in its serve log, when it has reported one. The
-    /// metrics collector scrapes this port in router mode.
-    pub async fn instance_port(&self) -> Option<u16> {
-        *self.instance_port.lock().await
-    }
-
     pub fn send_start(
         &self,
         preset_id: String,
@@ -795,6 +746,3 @@ impl Default for RuntimeManager {
         manager
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -50,6 +50,43 @@ fn parses_selected_metrics_in_order() {
 }
 
 #[test]
+fn encodes_model_name_for_router_metrics_query() {
+    assert_eq!(encode_query_component("my model"), "my%20model");
+    assert_eq!(
+        encode_query_component("org/model:Q4_K_M"),
+        "org%2Fmodel%3AQ4_K_M"
+    );
+    assert_eq!(encode_query_component("gemma-3.1~it"), "gemma-3.1~it");
+}
+
+#[tokio::test]
+async fn fetches_metrics_through_router_with_model_query() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind test listener");
+    let port = listener.local_addr().expect("get listener address").port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept request");
+        let mut request = [0u8; 512];
+        let count = stream.read(&mut request).await.expect("read request");
+        let request = String::from_utf8_lossy(&request[..count]);
+        assert!(request.starts_with("GET /metrics?model=org%2Fmodel%3AQ4_K_M HTTP/1.0\r\n"));
+        stream
+            .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\ntest")
+            .await
+            .expect("write response");
+    });
+
+    let body = fetch_metrics("127.0.0.1", port, "org/model:Q4_K_M")
+        .await
+        .expect("fetch metrics");
+    assert_eq!(body, "test");
+    server.await.expect("finish test server");
+}
+
+#[test]
 fn formats_epoch_timestamps() {
     assert_eq!(format_timestamp_ms(0), "1970-01-01T00:00:00.000Z");
     assert_eq!(
