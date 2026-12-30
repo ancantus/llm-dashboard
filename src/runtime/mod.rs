@@ -81,7 +81,9 @@ impl RuntimeStatus {
 pub struct RuntimeManager {
     status: Arc<RwLock<RuntimeStatus>>,
     command_tx: Option<mpsc::UnboundedSender<RuntimeCommand>>,
+    #[allow(dead_code)]
     database_url: Option<String>,
+    #[allow(dead_code)]
     monitor_interval: Duration,
 }
 
@@ -138,6 +140,7 @@ pub enum RuntimeCommand {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(dead_code)]
 struct PersistedState {
     active_run_id: Option<String>,
     active_preset_id: Option<String>,
@@ -185,10 +188,10 @@ impl RuntimeManager {
         let mut config_to_restore: Option<PersistedConfig> = None;
 
         // Try to restore previous state on startup
-        if let Some(ref db_url) = database_url {
-            if let Some(restored) = Self::restore_state(db_url, status.clone()).await {
-                config_to_restore = Some(restored);
-            }
+        if let Some(ref db_url) = database_url
+            && let Some(restored) = Self::restore_state(db_url, status.clone()).await
+        {
+            config_to_restore = Some(restored);
         }
 
         // Restore previous process if there was a saved config
@@ -234,14 +237,10 @@ impl RuntimeManager {
                             *s = new_status;
 
                             // Persist the running state
-                            if let Some(ref db_url) = database_url {
-                                if let Err(e) = Self::persist_running_state(
-                                    db_url, &preset_id, &run_id, &config,
-                                )
-                                .await
-                                {
-                                    eprintln!("Failed to persist runtime state: {}", e);
-                                }
+                            if let Some(ref db_url) = database_url
+                                && let Err(e) = Self::persist_running_state(db_url, &preset_id, &run_id, &config).await
+                            {
+                                eprintln!("Failed to persist runtime state: {}", e);
                             }
                         }
                         Err(e) => {
@@ -260,10 +259,10 @@ impl RuntimeManager {
                     }
 
                     // Clear persisted state on stop
-                    if let Some(ref db_url) = database_url {
-                        if let Err(e) = Self::clear_persisted_state(db_url).await {
-                            eprintln!("Failed to clear persisted runtime state: {}", e);
-                        }
+                    if let Some(ref db_url) = database_url
+                        && let Err(e) = Self::clear_persisted_state(db_url).await
+                    {
+                        eprintln!("Failed to clear persisted runtime state: {}", e);
                     }
 
                     *s = RuntimeStatus::stopped();
@@ -272,54 +271,54 @@ impl RuntimeManager {
 
             // Periodic process monitoring
             monitor_interval.tick().await;
-            if let Some(ref mut child) = process {
-                if let Some(exit_status) = child.try_wait().ok().flatten() {
-                    let exit_code = exit_status.code();
-                    eprintln!("Process exited with code: {:?}", exit_code);
+            if let Some(ref mut child) = process
+                && let Some(exit_status) = child.try_wait().ok().flatten()
+            {
+                let exit_code = exit_status.code();
+                eprintln!("Process exited with code: {:?}", exit_code);
 
-                    let mut s = status.write().await;
-                    *s = RuntimeStatus::stopped();
-                    process = None;
+                let mut s = status.write().await;
+                *s = RuntimeStatus::stopped();
+                process = None;
 
-                    // Attempt to restart if it was a normal run (not explicit stop)
-                    if let Some(ref db_url) = database_url {
-                        if let Some(restored) =
-                            Self::restore_state_from_db(db_url, status.clone()).await
-                        {
-                            eprintln!("Restarting process after crash...");
-                            match launch_process_from_config(&restored.config) {
-                                Ok(restart_child) => {
-                                    let pid = restart_child.id();
-                                    process = Some(restart_child);
-                                    let new_status = RuntimeStatus::running(
-                                        restored.run_id.clone(),
-                                        restored.preset_id.clone(),
-                                        pid,
-                                    );
-                                    *s = new_status;
+                // Attempt to restart if it was a normal run (not explicit stop)
+                if let Some(ref db_url) = database_url
+                    && let Some(restored) =
+                        Self::restore_state_from_db(db_url, status.clone()).await
+                {
+                    eprintln!("Restarting process after crash...");
+                    match launch_process_from_config(&restored.config) {
+                        Ok(restart_child) => {
+                            let pid = restart_child.id();
+                            process = Some(restart_child);
+                            let new_status = RuntimeStatus::running(
+                                restored.run_id.clone(),
+                                restored.preset_id.clone(),
+                                pid,
+                            );
+                            *s = new_status;
 
-                                    // Re-persist the state
-                                    if let Err(e) = Self::persist_running_state(
-                                        db_url,
-                                        &restored.preset_id,
-                                        &restored.run_id,
-                                        &restored.config,
-                                    )
-                                    .await
-                                    {
-                                        eprintln!(
-                                            "Failed to re-persist runtime state after restart: {}",
-                                            e
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    *s = RuntimeStatus::failed(format!(
-                                        "Failed to restart process: {}",
-                                        e
-                                    ));
-                                }
+                            // Re-persist the state
+                            if let Some(ref db_url) = database_url
+                                && let Err(e) = Self::persist_running_state(
+                                    db_url,
+                                    &restored.preset_id,
+                                    &restored.run_id,
+                                    &restored.config,
+                                )
+                                .await
+                            {
+                                eprintln!(
+                                    "Failed to re-persist runtime state after restart: {}",
+                                    e
+                                );
                             }
+                        }
+                        Err(e) => {
+                            *s = RuntimeStatus::failed(format!(
+                                "Failed to restart process: {}",
+                                e
+                            ));
                         }
                     }
                 }
