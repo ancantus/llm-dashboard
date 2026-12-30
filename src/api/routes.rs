@@ -481,7 +481,7 @@ fn Dashboard(
                             <p class="eyebrow">LOCAL INFERENCE</p>
                             <h1>LLM Dashboard</h1>
                         </div>
-                        <span class="status"><span class="status-dot"></span>Stopped</span>
+                        <span id="overall-status" class="status"><span class="status-dot"></span><span id="overall-status-label">Service stopped</span></span>
                     </header>
                     <section class="panel">
                         <div class="section-heading">
@@ -490,7 +490,7 @@ fn Dashboard(
                                 <h2 id="runtime-status-text">No active run</h2>
                             </div>
                             <div style="display: flex; gap: 8px; align-items: center;">
-                                <span id="runtime-status" class="status"><span class="status-dot"></span>Stopped</span>
+                                <span id="runtime-status" class="status"><span class="status-dot"></span><span id="runtime-status-label">Service stopped</span></span>
                                 <button id="stop-btn" style="display: none;" class="danger" onclick="stopPreset()">Stop</button>
                             </div>
                         </div>
@@ -678,32 +678,47 @@ fn Dashboard(
                             const status = await response.json();
                             const statusEl = document.getElementById('runtime-status');
                             const statusTextEl = document.getElementById('runtime-status-text');
+                            const runtimeLabelEl = document.getElementById('runtime-status-label');
+                            const overallStatusEl = document.getElementById('overall-status');
+                            const overallLabelEl = document.getElementById('overall-status-label');
                             const stopBtn = document.getElementById('stop-btn');
-                            if (statusEl && statusTextEl && stopBtn) {
-                                const dot = statusEl.querySelector('.status-dot');
-                                if (dot) {
-                                    if (status.state === 'running') {
-                                        dot.style.background = '#89d65b';
-                                        statusTextEl.textContent = `Running: ${status.active_preset_id || 'unknown'}`;
-                                        stopBtn.style.display = 'block';
-                                    } else if (status.state === 'starting') {
-                                        dot.style.background = '#f0b73e';
-                                        statusTextEl.textContent = 'Starting...';
-                                        stopBtn.style.display = 'block';
-                                    } else if (status.state === 'stopping') {
-                                        dot.style.background = '#f0b73e';
-                                        statusTextEl.textContent = 'Stopping...';
-                                        stopBtn.style.display = 'none';
-                                        stopBtn.disabled = true;
-                                    } else if (status.state === 'failed') {
-                                        dot.style.background = '#e06c73';
-                                        statusTextEl.textContent = `Failed: ${status.message || 'unknown error'}`;
-                                        stopBtn.style.display = 'none';
-                                    } else {
-                                        dot.style.background = '#89948e';
-                                        statusTextEl.textContent = 'No active run';
-                                        stopBtn.style.display = 'none';
-                                    }
+                            if (statusEl && statusTextEl && runtimeLabelEl && overallStatusEl && overallLabelEl && stopBtn) {
+                                const labels = {
+                                    running: ['#89d65b', 'Llama service running'],
+                                    starting: ['#f0b73e', 'Llama service starting'],
+                                    stopping: ['#f0b73e', 'Llama service stopping'],
+                                    failed: ['#e06c73', 'Llama service failed'],
+                                    stopped: ['#89948e', 'Llama service stopped'],
+                                };
+                                const [color, label] = labels[status.state] || labels.stopped;
+                                for (const badge of [statusEl, overallStatusEl]) {
+                                    const dot = badge.querySelector('.status-dot');
+                                    if (dot) dot.style.background = color;
+                                }
+                                runtimeLabelEl.textContent = label;
+                                overallLabelEl.textContent = label;
+                                if (status.state === 'running') {
+                                    const presetButton = [...document.querySelectorAll('.preset-list button[data-id][data-name]')].find(button => button.dataset.id === status.active_preset_id);
+                                    const presetName = presetButton?.dataset.name || 'selected preset';
+                                    statusTextEl.textContent = `Active preset: ${presetName}`;
+                                    stopBtn.style.display = 'block';
+                                    stopBtn.disabled = false;
+                                } else if (status.state === 'starting') {
+                                    statusTextEl.textContent = 'Starting model...';
+                                    stopBtn.style.display = 'block';
+                                    stopBtn.disabled = false;
+                                } else if (status.state === 'stopping') {
+                                    statusTextEl.textContent = 'Stopping model...';
+                                    stopBtn.style.display = 'none';
+                                    stopBtn.disabled = true;
+                                } else if (status.state === 'failed') {
+                                    statusTextEl.textContent = `Failed: ${status.message || 'unknown error'}`;
+                                    stopBtn.style.display = 'none';
+                                    stopBtn.disabled = false;
+                                } else {
+                                    statusTextEl.textContent = 'No active model';
+                                    stopBtn.style.display = 'none';
+                                    stopBtn.disabled = false;
                                 }
                             }
                         }
