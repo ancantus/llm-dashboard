@@ -13,8 +13,9 @@ use tokio::net::TcpListener;
 async fn main() -> Result<(), Box<dyn Error>> {
     let config = config::AppConfig::from_env()?;
     let database_path = storage::database_path()?;
-    let database = storage::connect(database_path).await?;
-    let (runtime_manager, _command_tx) = runtime::RuntimeManager::new();
+    let database = storage::connect(database_path.clone()).await?;
+    let (runtime_manager, _command_tx) =
+        runtime::RuntimeManager::new(Some(database_path.to_string_lossy().to_string()));
     let listener = TcpListener::bind(config.listen_address()).await?;
     let app = api::router(database, runtime_manager);
 
