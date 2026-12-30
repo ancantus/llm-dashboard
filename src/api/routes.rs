@@ -216,12 +216,39 @@ fn Dashboard(
     };
     let param_options = crate::catalog::CLI_PARAMS
         .iter()
-        .map(|spec| view! { <option value=spec.flag label=spec.description></option> })
+        .map(|spec| view! { <option value=spec.flag></option> })
         .collect_view();
     let env_options = crate::catalog::ENV_VARS
         .iter()
-        .map(|spec| view! { <option value=spec.name label=spec.description></option> })
+        .map(|spec| view! { <option value=spec.name></option> })
         .collect_view();
+    let param_descriptions: std::collections::BTreeMap<&str, String> = crate::catalog::CLI_PARAMS
+        .iter()
+        .map(|spec| {
+            let expects = match spec.kind {
+                crate::catalog::ParamKind::NoValue => "no value".to_string(),
+                crate::catalog::ParamKind::Integer => "an integer".to_string(),
+                crate::catalog::ParamKind::Float => "a number".to_string(),
+                crate::catalog::ParamKind::Text => "a value".to_string(),
+                crate::catalog::ParamKind::Choice(choices) => {
+                    format!("one of: {}", choices.join(", "))
+                }
+            };
+            (
+                spec.flag,
+                format!("{} (expects {})", spec.description, expects),
+            )
+        })
+        .collect();
+    let env_descriptions: std::collections::BTreeMap<&str, &str> = crate::catalog::ENV_VARS
+        .iter()
+        .map(|spec| (spec.name, spec.description))
+        .collect();
+    let catalogs_js = format!(
+        "const PARAM_DESCRIPTIONS = {}; const ENV_DESCRIPTIONS = {};",
+        serde_json::to_string(&param_descriptions).unwrap_or_else(|_| "{}".to_string()),
+        serde_json::to_string(&env_descriptions).unwrap_or_else(|_| "{}".to_string()),
+    );
     let preset_rows = presets.iter().map(|preset| {
         let environment = &preset.environment_variables;
         let env_text = if environment.is_empty() {
@@ -328,6 +355,7 @@ fn Dashboard(
                         <div class="empty-state">Run a preset to see metrics and host activity here.</div>
                     </section>
                 </main>
+                <script>{catalogs_js}</script>
                 <script>{r#"function editPreset(button) {
                     const preset = JSON.parse(button.dataset.preset);
                     const form = document.getElementById('preset-form');
@@ -345,8 +373,9 @@ fn Dashboard(
                 function addEnvironmentRow(name = '', value = '') {
                     const row = document.createElement('div');
                     row.className = 'environment-row';
-                    row.innerHTML = '<label>Variable name<input class="env-name" list="llama-env-options" required></label><label>Value<input class="env-value"></label><button type="button" class="danger" aria-label="Remove environment variable">Remove</button>';
+                    row.innerHTML = '<label>Variable name<input class="env-name" list="llama-env-options" required><small class="env-help"></small></label><label>Value<input class="env-value"></label><button type="button" class="danger" aria-label="Remove environment variable">Remove</button>';
                     row.querySelector('.env-name').value = name;
+                    refreshEnvHelp(row);
                     row.querySelector('.env-value').value = value;
                     row.querySelector('button').addEventListener('click', () => row.remove());
                     document.getElementById('environment-rows').append(row);
@@ -354,12 +383,29 @@ fn Dashboard(
                 function addCliRow(flag = '', value = '') {
                     const row = document.createElement('div');
                     row.className = 'cli-row';
-                    row.innerHTML = '<label>Parameter<input class="cli-flag" list="llama-arg-options" required placeholder="--ctx-size"></label><label>Value<input class="cli-value" placeholder="Blank for flags without a value"></label><button type="button" class="danger" aria-label="Remove parameter">Remove</button>';
+                    row.innerHTML = '<label>Parameter<input class="cli-flag" list="llama-arg-options" required placeholder="--ctx-size"><small class="cli-help"></small></label><label>Value<input class="cli-value" placeholder="Blank for flags without a value"></label><button type="button" class="danger" aria-label="Remove parameter">Remove</button>';
                     row.querySelector('.cli-flag').value = flag;
+                    refreshParamHelp(row);
                     row.querySelector('.cli-value').value = value;
                     row.querySelector('button').addEventListener('click', () => row.remove());
                     document.getElementById('cli-rows').append(row);
                 }
+                function refreshParamHelp(row) {
+                    const flag = row.querySelector('.cli-flag').value.trim();
+                    const help = row.querySelector('.cli-help');
+                    const description = PARAM_DESCRIPTIONS[flag];
+                    help.textContent = description ?? (flag ? 'Unknown parameter' : '');
+                }
+                function refreshEnvHelp(row) {
+                    const name = row.querySelector('.env-name').value.trim();
+                    const help = row.querySelector('.env-help');
+                    const description = ENV_DESCRIPTIONS[name];
+                    help.textContent = description ?? (name ? 'Unknown variable' : '');
+                }
+                document.addEventListener('input', event => {
+                    if (event.target.classList.contains('cli-flag')) refreshParamHelp(event.target.closest('.cli-row'));
+                    if (event.target.classList.contains('env-name')) refreshEnvHelp(event.target.closest('.environment-row'));
+                });
                 async function savePreset(event) {
                     event.preventDefault();
                     const form = event.currentTarget;
@@ -500,6 +546,7 @@ const STYLES: &str = r#"
     fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; grid-column: 1 / -1; min-width: 0; padding: 14px; border: 1px solid #303b35; border-radius: 8px; }
     #environment-rows, #cli-rows { display: grid; gap: 8px; grid-column: 1 / -1; }
     .environment-row, .cli-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; }
+    .cli-help:empty, .env-help:empty { display: none; }
     legend { padding: 0 6px; color: #d6dfda; font-size: 13px; font-weight: 700; }
     label { display: grid; gap: 6px; color: #aebbb4; font-size: 12px; }
     input, textarea, select { width: 100%; padding: 9px; border: 1px solid #39443f; border-radius: 6px; background: #101513; color: #edf1ef; font: inherit; }
