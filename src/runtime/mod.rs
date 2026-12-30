@@ -1,9 +1,9 @@
+use crate::storage::presets::{GpuLayers, Preset};
 use serde::Serialize;
 use std::process::Command;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio::sync::RwLock;
-use crate::storage::presets::{Preset, GpuLayers};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -112,10 +112,14 @@ impl From<&Preset> for PresetConfig {
             parallelism: preset.server_settings.parallelism as i32,
             threads: preset.server_settings.threads.map(|t| t as i32),
             gpu_layers: preset.server_settings.gpu_layers.clone(),
-            environment_variables: preset.environment_variables.iter().map(|ev| EnvironmentVariable {
-                name: ev.name.clone(),
-                value: ev.value.clone(),
-            }).collect(),
+            environment_variables: preset
+                .environment_variables
+                .iter()
+                .map(|ev| EnvironmentVariable {
+                    name: ev.name.clone(),
+                    value: ev.value.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -141,10 +145,13 @@ impl RuntimeManager {
             Self::worker(rx, status_clone).await;
         });
 
-        (Self {
-            status,
-            command_tx: Some(tx.clone()),
-        }, tx)
+        (
+            Self {
+                status,
+                command_tx: Some(tx.clone()),
+            },
+            tx,
+        )
     }
 
     async fn worker(
@@ -230,7 +237,8 @@ fn launch_process_from_config(config: &PresetConfig) -> Result<std::process::Chi
         cmd.env(&env_var.name, &env_var.value);
     }
 
-    cmd.spawn().map_err(|e| format!("Failed to spawn process: {}", e))
+    cmd.spawn()
+        .map_err(|e| format!("Failed to spawn process: {}", e))
 }
 
 impl RuntimeManager {
@@ -238,11 +246,20 @@ impl RuntimeManager {
         self.status.read().await.clone()
     }
 
-    pub fn send_start(&self, preset_id: String, run_id: String, config: PresetConfig) -> Result<(), String> {
+    pub fn send_start(
+        &self,
+        preset_id: String,
+        run_id: String,
+        config: PresetConfig,
+    ) -> Result<(), String> {
         self.command_tx
             .as_ref()
             .ok_or_else(|| "Runtime not initialized".to_string())?
-            .send(RuntimeCommand::Start { preset_id, run_id, config })
+            .send(RuntimeCommand::Start {
+                preset_id,
+                run_id,
+                config,
+            })
             .map_err(|e| format!("Failed to send start command: {}", e))
     }
 
