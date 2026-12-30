@@ -121,12 +121,14 @@ async fn start_run(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Preset not found".to_string()))?;
 
     let run_id = Uuid::new_v4().to_string();
-    
+
     // Convert preset to PresetConfig for the command
     use crate::runtime::PresetConfig;
     let config: PresetConfig = (&preset).into();
-    
-    state.runtime_manager.send_start(request.preset_id.clone(), run_id.clone(), config)
+
+    state
+        .runtime_manager
+        .send_start(request.preset_id.clone(), run_id.clone(), config)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     // Return current status (will be updated by background worker)
@@ -137,7 +139,9 @@ async fn start_run(
 async fn stop_run(
     State(state): State<AppState>,
 ) -> Result<Json<RuntimeStatus>, (StatusCode, String)> {
-    state.runtime_manager.send_stop()
+    state
+        .runtime_manager
+        .send_stop()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     // Return current status (will be updated by background worker)
