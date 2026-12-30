@@ -17,7 +17,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (runtime_manager, _command_tx) =
         runtime::RuntimeManager::new(Some(database_path.to_string_lossy().to_string()));
     let listener = TcpListener::bind(config.listen_address()).await?;
-    let app = api::router(database, runtime_manager);
+    let app = api::router(database, runtime_manager, &config);
 
     println!(
         "llm-dashboard listening on http://{}/",
