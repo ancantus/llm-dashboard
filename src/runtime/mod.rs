@@ -238,7 +238,10 @@ impl RuntimeManager {
 
                             // Persist the running state
                             if let Some(ref db_url) = database_url
-                                && let Err(e) = Self::persist_running_state(db_url, &preset_id, &run_id, &config).await
+                                && let Err(e) = Self::persist_running_state(
+                                    db_url, &preset_id, &run_id, &config,
+                                )
+                                .await
                             {
                                 eprintln!("Failed to persist runtime state: {}", e);
                             }
@@ -315,10 +318,7 @@ impl RuntimeManager {
                             }
                         }
                         Err(e) => {
-                            *s = RuntimeStatus::failed(format!(
-                                "Failed to restart process: {}",
-                                e
-                            ));
+                            *s = RuntimeStatus::failed(format!("Failed to restart process: {}", e));
                         }
                     }
                 }
