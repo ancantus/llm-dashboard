@@ -5,8 +5,8 @@ use sqlx::{FromRow, Sqlite, SqlitePool};
 pub struct Preset {
     pub id: String,
     pub name: String,
-    pub server_executable: String,
-    pub model_path: String,
+    pub model: String,
+    pub cache_dir: String,
     pub server_settings: ServerSettings,
     pub environment_variables: Vec<EnvironmentVariable>,
     pub api_defaults: ApiDefaults,
@@ -18,8 +18,8 @@ pub struct Preset {
 struct PresetRow {
     id: String,
     name: String,
-    server_executable: String,
-    model_path: String,
+    model: String,
+    cache_dir: String,
     created_at_unix_ms: i64,
     updated_at_unix_ms: i64,
 }
@@ -27,8 +27,8 @@ struct PresetRow {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PresetInput {
     pub name: String,
-    pub server_executable: String,
-    pub model_path: String,
+    pub model: String,
+    pub cache_dir: String,
     pub server_settings: ServerSettings,
     pub environment_variables: Vec<EnvironmentVariable>,
     pub api_defaults: ApiDefaults,
@@ -69,7 +69,7 @@ pub enum GpuLayers {
 }
 
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Preset>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, PresetRow>("SELECT id, name, server_executable, model_path, created_at_unix_ms, updated_at_unix_ms FROM presets ORDER BY name COLLATE NOCASE")
+    let rows = sqlx::query_as::<_, PresetRow>("SELECT id, name, model, cache_dir, created_at_unix_ms, updated_at_unix_ms FROM presets ORDER BY name COLLATE NOCASE")
         .fetch_all(pool)
         .await?;
     let mut presets = Vec::with_capacity(rows.len());
@@ -80,7 +80,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Preset>, sqlx::Error> {
 }
 
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Preset>, sqlx::Error> {
-    let row = sqlx::query_as::<_, PresetRow>("SELECT id, name, server_executable, model_path, created_at_unix_ms, updated_at_unix_ms FROM presets WHERE id = ?")
+    let row = sqlx::query_as::<_, PresetRow>("SELECT id, name, model, cache_dir, created_at_unix_ms, updated_at_unix_ms FROM presets WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -94,8 +94,8 @@ pub async fn create(pool: &SqlitePool, input: PresetInput) -> Result<Preset, sql
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_ms();
     let mut tx = pool.begin().await?;
-    sqlx::query("INSERT INTO presets (id, name, server_executable, model_path, configuration_json, created_at_unix_ms, updated_at_unix_ms) VALUES (?, ?, ?, ?, '{}', ?, ?)")
-        .bind(&id).bind(&input.name).bind(&input.server_executable).bind(&input.model_path).bind(now).bind(now).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO presets (id, name, model, cache_dir, configuration_json, created_at_unix_ms, updated_at_unix_ms) VALUES (?, ?, ?, ?, '{}', ?, ?)")
+        .bind(&id).bind(&input.name).bind(&input.model).bind(&input.cache_dir).bind(now).bind(now).execute(&mut *tx).await?;
     save_settings(&mut tx, &id, &input).await?;
     tx.commit().await?;
     get(pool, &id)
@@ -109,8 +109,8 @@ pub async fn update(
     input: PresetInput,
 ) -> Result<Option<Preset>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let result = sqlx::query("UPDATE presets SET name = ?, server_executable = ?, model_path = ?, updated_at_unix_ms = ? WHERE id = ?")
-        .bind(&input.name).bind(&input.server_executable).bind(&input.model_path)
+    let result = sqlx::query("UPDATE presets SET name = ?, model = ?, cache_dir = ?, updated_at_unix_ms = ? WHERE id = ?")
+        .bind(&input.name).bind(&input.model).bind(&input.cache_dir)
         .bind(now_ms()).bind(id).execute(&mut *tx).await?;
     if result.rows_affected() == 0 {
         tx.rollback().await?;
@@ -167,7 +167,7 @@ async fn load(pool: &SqlitePool, row: PresetRow) -> Result<Preset, sqlx::Error> 
     let defaults = sqlx::query_as::<_, (f64, f64, i64, i64, f64)>("SELECT temperature, top_p, top_k, max_tokens, repeat_penalty FROM preset_api_defaults WHERE preset_id = ?").bind(&row.id).fetch_optional(pool).await?;
     let environment_variables = sqlx::query_as::<_, (String, String)>("SELECT name, value FROM preset_environment_variables WHERE preset_id = ? ORDER BY name COLLATE NOCASE").bind(&row.id).fetch_all(pool).await?;
     let (host, port, context_size, parallelism, threads, mode, count) =
-        settings.unwrap_or(("127.0.0.1".into(), 9931, 0, -1, None, "auto".into(), None));
+        settings.unwrap_or(("0.0.0.0".into(), 11434, 0, -1, None, "auto".into(), None));
     let gpu_layers = match mode.as_str() {
         "all" => GpuLayers::All,
         "count" => GpuLayers::Count(count.unwrap_or(0) as u32),
@@ -178,8 +178,8 @@ async fn load(pool: &SqlitePool, row: PresetRow) -> Result<Preset, sqlx::Error> 
     Ok(Preset {
         id: row.id,
         name: row.name,
-        server_executable: row.server_executable,
-        model_path: row.model_path,
+        model: row.model,
+        cache_dir: row.cache_dir,
         server_settings: ServerSettings {
             host,
             port: port as u16,
