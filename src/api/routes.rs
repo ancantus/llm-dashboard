@@ -9,28 +9,35 @@ use leptos::{prelude::*, tachys::view::RenderHtml};
 use uuid::Uuid;
 
 use crate::{
+    config::AppConfig,
     runtime::{RuntimeManager, RuntimeStatus},
     storage::SqlitePool,
-    storage::presets::{self, GpuLayers, Preset, PresetInput},
+    storage::presets::{self, Preset, PresetInput},
 };
 
 #[derive(Clone)]
 struct AppState {
     pool: SqlitePool,
     runtime_manager: RuntimeManager,
+    llama_host: String,
+    llama_port: u16,
+    llama_cache_dir: String,
 }
 
 impl AppState {
-    fn new(pool: SqlitePool, runtime_manager: RuntimeManager) -> Self {
+    fn new(pool: SqlitePool, runtime_manager: RuntimeManager, config: &AppConfig) -> Self {
         Self {
             pool,
             runtime_manager,
+            llama_host: config.llama_host().to_string(),
+            llama_port: config.llama_port(),
+            llama_cache_dir: config.llama_cache_dir().to_string(),
         }
     }
 }
 
-pub fn router(pool: SqlitePool, runtime_manager: RuntimeManager) -> Router {
-    let state = AppState::new(pool, runtime_manager);
+pub fn router(pool: SqlitePool, runtime_manager: RuntimeManager, config: &AppConfig) -> Router {
+    let state = AppState::new(pool, runtime_manager, config);
     Router::new()
         .route("/api/health", get(health))
         .route("/", get(index))
@@ -50,7 +57,7 @@ async fn index(State(state): State<AppState>) -> Result<Html<String>, StatusCode
     let presets = presets::list(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let page = view! { <Dashboard presets=presets/> };
+    let page = view! { <Dashboard presets=presets llama_host=state.llama_host.clone() llama_port=state.llama_port llama_cache_dir=state.llama_cache_dir.clone()/> };
     Ok(Html(page.to_html()))
 }
 
@@ -117,9 +124,13 @@ async fn start_preset(
 
     let run_id = Uuid::new_v4().to_string();
 
-    // Convert preset to PresetConfig for the command
+    // Convert preset to PresetConfig for the command, filling in the
+    // host-level settings from dashboard configuration.
     use crate::runtime::PresetConfig;
-    let config: PresetConfig = (&preset).into();
+    let mut config: PresetConfig = (&preset).into();
+    config.host = state.llama_host.clone();
+    config.port = state.llama_port;
+    config.cache_dir = state.llama_cache_dir.clone();
 
     state
         .runtime_manager
@@ -167,33 +178,53 @@ struct HealthResponse {
 }
 
 #[component]
-fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
+fn Dashboard(
+    presets: Vec<Preset>,
+    llama_host: String,
+    llama_port: u16,
+    llama_cache_dir: String,
+) -> impl IntoView {
+    let host_line = if llama_cache_dir.is_empty() {
+        format!(
+            "llama serve on {}:{} (dashboard host configuration)",
+            llama_host, llama_port
+        )
+    } else {
+        format!(
+            "llama serve on {}:{} · cache {} (dashboard host configuration)",
+            llama_host, llama_port, llama_cache_dir
+        )
+    };
     let preset_rows = presets.iter().map(|preset| {
         let environment = &preset.environment_variables;
-        let settings = &preset.server_settings;
-        let defaults = &preset.api_defaults;
-        let env_text = environment.iter().map(|entry| format!("{}={}", entry.name, entry.value)).collect::<Vec<_>>().join("\n");
+        let env_text = if environment.is_empty() {
+            "none".to_string()
+        } else {
+            environment.iter().map(|entry| format!("{}={}", entry.name, entry.value)).collect::<Vec<_>>().join("\n")
+        };
+        let params_text = if preset.cli_params.is_empty() {
+            "none (llama.cpp defaults)".to_string()
+        } else {
+            preset.cli_params.iter().map(|param| {
+                match &param.value {
+                    Some(value) if !value.is_empty() => format!("{} {}", param.flag, value),
+                    _ => param.flag.clone(),
+                }
+            }).collect::<Vec<_>>().join(" · ")
+        };
         let id = preset.id.clone();
         let preset_json = serde_json::json!({
             "id": preset.id,
             "name": preset.name,
             "model": preset.model,
-            "cache_dir": preset.cache_dir,
-            "server_settings": settings,
+            "cli_params": preset.cli_params,
             "environment_variables": environment,
-            "api_defaults": defaults,
         }).to_string();
-        let subtitle = if preset.cache_dir.is_empty() {
-            preset.model.clone()
-        } else {
-            format!("{} · {}", preset.model, preset.cache_dir)
-        };
         view! {
         <article class="preset-card">
-            <div><h3>{preset.name.clone()}</h3><p class="muted">{subtitle}</p>
-                <p class="detail">Server: {format!("{}:{} · context {} · parallel {} · threads {} · GPU layers {}", settings.host, settings.port, if settings.context_size == 0 { "model default".to_string() } else { settings.context_size.to_string() }, if settings.parallelism == -1 { "auto".to_string() } else { settings.parallelism.to_string() }, settings.threads.map_or("default".to_string(), |n| n.to_string()), match settings.gpu_layers { GpuLayers::Auto => "auto".to_string(), GpuLayers::All => "all".to_string(), GpuLayers::Count(n) => n.to_string() })}</p>
+            <div><h3>{preset.name.clone()}</h3><p class="muted">{preset.model.clone()}</p>
+                <p class="detail">Parameters: {params_text}</p>
                 <p class="detail">Environment: {env_text}</p>
-                <p class="detail">Generation defaults: {format!("temperature {} · top-p {} · top-k {} · max tokens {} · repeat penalty {}", defaults.temperature, defaults.top_p, defaults.top_k, if defaults.max_tokens == -1 { "unlimited".to_string() } else { defaults.max_tokens.to_string() }, defaults.repeat_penalty)}</p>
             </div>
             <div class="preset-actions">
                 <button class="primary" type="button" onclick="startPreset(this)" data-id=id.clone() data-name={preset.name.clone()}>Start</button>
@@ -230,7 +261,7 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                                 <button id="stop-btn" style="display: none;" class="danger" onclick="stopPreset()">Stop</button>
                             </div>
                         </div>
-                        <p class="muted">Create a preset to configure llama-server.</p>
+                        <p class="muted">{host_line}</p>
                     </section>
                     <section class="panel">
                         <div class="section-heading">
@@ -244,28 +275,40 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                             <input name="id" type="hidden"/>
                             <label>{"Name (llama.cpp alias)"}<input name="name" required/><small>{"Sent to llama-server as --alias; API clients use this as the model name"}</small></label>
                             <label>Model<input name="model" placeholder="bartowski/Qwen_Qwen3.5-35B-A3B-GGUF:Q4_K_M" required/><small>Passed to llama.cpp as -hf; downloaded into the cache if missing</small></label>
-                            <label>Cache directory<input name="cache_dir" placeholder="llama.cpp model cache directory"/><small>Set as LLAMA_CACHE for llama-server; leave blank to inherit the dashboard environment</small></label>
-                            <fieldset><legend>llama-server settings</legend>
-                                <label>Host<input name="host" value="0.0.0.0" required/></label>
-                                <label>Port<input name="port" type="number" min="1" max="65535" value="11434" required/></label>
-                                <label>Context size<input name="context_size" type="number" min="0" value="0" required/><small>0 uses the model default</small></label>
-                                <label>Parallel slots<input name="parallelism" type="number" min="-1" value="-1" required/><small>-1 selects automatic</small></label>
-                                <label>CPU threads<input name="threads" type="number" min="1" placeholder="Use llama.cpp default"/></label>
-                                <label>GPU layers<select name="gpu_layers_mode"><option value="auto">Automatic</option><option value="all">All layers</option><option value="count">Number of layers</option></select></label>
-                                <label id="gpu-layers-count-wrap" hidden>GPU layer count<input name="gpu_layers_count" type="number" min="0" value="0"/></label>
+                            <fieldset><legend>{"Additional llama.cpp parameters"}</legend>
+                                <p class="muted" style="grid-column: 1 / -1; margin: 0;">{"Only parameters listed here are passed to llama-server; anything omitted uses llama.cpp's own default. Leave the value blank for flags that take none, such as --metrics."}</p>
+                                <div id="cli-rows"></div>
+                                <button type="button" class="secondary" onclick="addCliRow()">+ Add parameter</button>
                             </fieldset>
                             <fieldset><legend>Environment variables</legend>
                                 <div id="environment-rows"></div>
-                                <button type="button" class="secondary" onclick="addEnvironmentRow()">Add environment variable</button>
+                                <button type="button" class="secondary" onclick="addEnvironmentRow()">+ Add environment variable</button>
                             </fieldset>
-                            <fieldset><legend>{"API generation defaults (llama.cpp defaults)"}</legend>
-                                <p class="muted" style="grid-column: 1 / -1; margin: 0;">{"Pre-filled with llama.cpp defaults and passed to llama-server as --temp, --top-k, --top-p, and --repeat-penalty. Edit to override; per-request API parameters still take precedence."}</p>
-                                <label>Temperature<input name="temperature" type="number" min="0" step="0.01" value="0.8" required/></label>
-                                <label>Top-p<input name="top_p" type="number" min="0" max="1" step="0.01" value="0.95" required/></label>
-                                <label>Top-k<input name="top_k" type="number" min="0" value="40" required/></label>
-                                <label>Maximum tokens<input name="max_tokens" type="number" min="-1" value="-1" required/><small>{"-1 means no limit (llama.cpp default)"}</small></label>
-                                <label>Repeat penalty<input name="repeat_penalty" type="number" min="0" step="0.01" value="1" required/><small>{"1.0 disables it (llama.cpp default)"}</small></label>
-                            </fieldset>
+                            <datalist id="llama-arg-options">
+                                <option value="--ctx-size" label="context size"></option>
+                                <option value="--parallel" label="parallel slots"></option>
+                                <option value="--threads" label="CPU threads"></option>
+                                <option value="--gpu-layers" label="GPU layers (-1 = all)"></option>
+                                <option value="--batch-size" label="logical batch size"></option>
+                                <option value="--ubatch-size" label="physical batch size"></option>
+                                <option value="--cache-type-k" label="KV cache type for K"></option>
+                                <option value="--cache-type-v" label="KV cache type for V"></option>
+                                <option value="--flash-attn" label="Flash Attention (on/off/auto)"></option>
+                                <option value="--temp" label="temperature"></option>
+                                <option value="--top-k" label="top-k sampling"></option>
+                                <option value="--top-p" label="top-p sampling"></option>
+                                <option value="--min-p" label="min-p sampling"></option>
+                                <option value="--repeat-penalty" label="repeat penalty"></option>
+                                <option value="--predict" label="max tokens to predict"></option>
+                                <option value="--metrics" label="enable /metrics endpoint"></option>
+                                <option value="--moe-cache-fit" label="fit MoE experts to free memory"></option>
+                                <option value="--jinja" label="jinja chat templates"></option>
+                            </datalist>
+                            <datalist id="llama-env-options">
+                                <option value="LLAMA_CACHE"></option>
+                                <option value="CUDA_VISIBLE_DEVICES"></option>
+                                <option value="HIP_VISIBLE_DEVICES"></option>
+                            </datalist>
                             <button type="submit">Save preset</button>
                             <button type="button" class="secondary" onclick="closePresetForm()">Cancel</button>
                         </form>
@@ -288,48 +331,39 @@ fn Dashboard(presets: Vec<Preset>) -> impl IntoView {
                     form.elements.id.value = preset.id;
                     form.elements.name.value = preset.name;
                     form.elements.model.value = preset.model;
-                    form.elements.cache_dir.value = preset.cache_dir;
+                    document.getElementById('cli-rows').replaceChildren();
+                    (preset.cli_params ?? []).forEach(param => addCliRow(param.flag, param.value ?? ''));
                     document.getElementById('environment-rows').replaceChildren();
                     preset.environment_variables.forEach(variable => addEnvironmentRow(variable.name, variable.value));
-                    const settings = preset.server_settings;
-                    form.elements.host.value = settings.host;
-                    form.elements.port.value = settings.port;
-                    form.elements.context_size.value = settings.context_size;
-                    form.elements.parallelism.value = settings.parallelism;
-                    form.elements.threads.value = settings.threads ?? '';
-                    form.elements.gpu_layers_mode.value = settings.gpu_layers.mode;
-                    form.elements.gpu_layers_count.value = settings.gpu_layers.mode === 'count' ? settings.gpu_layers.count : 0;
-                    document.getElementById('gpu-layers-count-wrap').hidden = settings.gpu_layers.mode !== 'count';
-                    form.elements.environment_variables.value = preset.environment_variables.map(v => `${v.name}=${v.value}`).join('\n');
-                    form.elements.temperature.value = preset.api_defaults.temperature;
-                    form.elements.top_p.value = preset.api_defaults.top_p;
-                    form.elements.top_k.value = preset.api_defaults.top_k;
-                    form.elements.max_tokens.value = preset.api_defaults.max_tokens;
-                    form.elements.repeat_penalty.value = preset.api_defaults.repeat_penalty;
                     form.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }
-                function closePresetForm() { const form = document.getElementById('preset-form'); form.hidden = true; form.reset(); document.getElementById('environment-rows').replaceChildren(); document.getElementById('gpu-layers-count-wrap').hidden = true; }
+                function closePresetForm() { const form = document.getElementById('preset-form'); form.hidden = true; form.reset(); document.getElementById('cli-rows').replaceChildren(); document.getElementById('environment-rows').replaceChildren(); }
                 function addEnvironmentRow(name = '', value = '') {
                     const row = document.createElement('div');
                     row.className = 'environment-row';
-                    row.innerHTML = '<label>Variable name<input class="env-name" required></label><label>Value<input class="env-value"></label><button type="button" class="danger" aria-label="Remove environment variable">Remove</button>';
+                    row.innerHTML = '<label>Variable name<input class="env-name" list="llama-env-options" required></label><label>Value<input class="env-value"></label><button type="button" class="danger" aria-label="Remove environment variable">Remove</button>';
                     row.querySelector('.env-name').value = name;
                     row.querySelector('.env-value').value = value;
                     row.querySelector('button').addEventListener('click', () => row.remove());
                     document.getElementById('environment-rows').append(row);
                 }
-                document.addEventListener('change', event => {
-                    if (event.target.name === 'gpu_layers_mode') document.getElementById('gpu-layers-count-wrap').hidden = event.target.value !== 'count';
-                });
+                function addCliRow(flag = '', value = '') {
+                    const row = document.createElement('div');
+                    row.className = 'cli-row';
+                    row.innerHTML = '<label>Parameter<input class="cli-flag" list="llama-arg-options" required placeholder="--ctx-size"></label><label>Value<input class="cli-value" placeholder="Blank for flags without a value"></label><button type="button" class="danger" aria-label="Remove parameter">Remove</button>';
+                    row.querySelector('.cli-flag').value = flag;
+                    row.querySelector('.cli-value').value = value;
+                    row.querySelector('button').addEventListener('click', () => row.remove());
+                    document.getElementById('cli-rows').append(row);
+                }
                 async function savePreset(event) {
                     event.preventDefault();
                     const form = event.currentTarget;
                     const data = new FormData(form);
                     const environment_variables = [...document.querySelectorAll('#environment-rows .environment-row')].map(row => ({ name: row.querySelector('.env-name').value, value: row.querySelector('.env-value').value }));
+                    const cli_params = [...document.querySelectorAll('#cli-rows .cli-row')].map(row => { const value = row.querySelector('.cli-value').value.trim(); return { flag: row.querySelector('.cli-flag').value.trim(), value: value ? value : null }; });
                     const id = data.get('id');
-                    const gpuMode = data.get('gpu_layers_mode');
-                    const gpu_layers = gpuMode === 'count' ? { mode: 'count', count: Number(data.get('gpu_layers_count')) } : { mode: gpuMode };
-                    const payload = { name: data.get('name'), model: data.get('model'), cache_dir: data.get('cache_dir'), server_settings: { host: data.get('host'), port: Number(data.get('port')), context_size: Number(data.get('context_size')), parallelism: Number(data.get('parallelism')), threads: data.get('threads') ? Number(data.get('threads')) : null, gpu_layers }, environment_variables, api_defaults: { temperature: Number(data.get('temperature')), top_p: Number(data.get('top_p')), top_k: Number(data.get('top_k')), max_tokens: Number(data.get('max_tokens')), repeat_penalty: Number(data.get('repeat_penalty')) } };
+                    const payload = { name: data.get('name'), model: data.get('model'), cli_params, environment_variables };
                     const response = await fetch(id ? `/api/presets/${encodeURIComponent(id)}` : '/api/presets', { method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
                     if (response.ok) location.reload(); else alert('Could not save preset. Check that its name is unique and all values are valid.');
                     return false;
@@ -460,8 +494,8 @@ const STYLES: &str = r#"
     .detail { margin: 7px 0 0; color: #9eaaa4; font-size: 12px; overflow-wrap: anywhere; }
     form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
     fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; grid-column: 1 / -1; min-width: 0; padding: 14px; border: 1px solid #303b35; border-radius: 8px; }
-    #environment-rows { display: grid; gap: 8px; grid-column: 1 / -1; }
-    .environment-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; }
+    #environment-rows, #cli-rows { display: grid; gap: 8px; grid-column: 1 / -1; }
+    .environment-row, .cli-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; }
     legend { padding: 0 6px; color: #d6dfda; font-size: 13px; font-weight: 700; }
     label { display: grid; gap: 6px; color: #aebbb4; font-size: 12px; }
     input, textarea, select { width: 100%; padding: 9px; border: 1px solid #39443f; border-radius: 6px; background: #101513; color: #edf1ef; font: inherit; }

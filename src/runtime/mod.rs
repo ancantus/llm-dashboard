@@ -1,4 +1,4 @@
-use crate::storage::presets::{GpuLayers, Preset};
+use crate::storage::presets::{CliParam, Preset};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::sync::Arc;
@@ -91,18 +91,11 @@ pub struct RuntimeManager {
 pub struct PresetConfig {
     pub alias: String,
     pub model: String,
+    // Host-level settings, filled in from dashboard configuration at start.
     pub cache_dir: String,
     pub host: String,
     pub port: u16,
-    pub context_size: i32,
-    pub parallelism: i32,
-    pub threads: Option<i32>,
-    pub gpu_layers: GpuLayers,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub top_k: u32,
-    pub max_tokens: i32,
-    pub repeat_penalty: f32,
+    pub cli_params: Vec<CliParam>,
     pub environment_variables: Vec<EnvironmentVariable>,
 }
 
@@ -117,18 +110,10 @@ impl From<&Preset> for PresetConfig {
         PresetConfig {
             alias: preset.name.clone(),
             model: preset.model.clone(),
-            cache_dir: preset.cache_dir.clone(),
-            host: preset.server_settings.host.clone(),
-            port: preset.server_settings.port,
-            context_size: preset.server_settings.context_size as i32,
-            parallelism: preset.server_settings.parallelism,
-            threads: preset.server_settings.threads.map(|t| t as i32),
-            gpu_layers: preset.server_settings.gpu_layers.clone(),
-            temperature: preset.api_defaults.temperature,
-            top_p: preset.api_defaults.top_p,
-            top_k: preset.api_defaults.top_k,
-            max_tokens: preset.api_defaults.max_tokens,
-            repeat_penalty: preset.api_defaults.repeat_penalty,
+            cache_dir: String::new(),
+            host: String::new(),
+            port: 0,
+            cli_params: preset.cli_params.clone(),
             environment_variables: preset
                 .environment_variables
                 .iter()
@@ -488,34 +473,15 @@ fn launch_process_from_config(config: &PresetConfig) -> Result<std::process::Chi
     }
     cmd.arg("--host").arg(&config.host);
     cmd.arg("--port").arg(config.port.to_string());
-    cmd.arg("--temp").arg(config.temperature.to_string());
-    cmd.arg("--top-k").arg(config.top_k.to_string());
-    cmd.arg("--top-p").arg(config.top_p.to_string());
-    cmd.arg("--repeat-penalty")
-        .arg(config.repeat_penalty.to_string());
-    if config.max_tokens >= 0 {
-        cmd.arg("--predict").arg(config.max_tokens.to_string());
-    }
 
-    if config.context_size > 0 {
-        cmd.arg("--ctx-size").arg(config.context_size.to_string());
-    }
-
-    if config.parallelism >= 0 {
-        cmd.arg("--parallel").arg(config.parallelism.to_string());
-    }
-
-    if let Some(threads) = config.threads {
-        cmd.arg("--threads").arg(threads.to_string());
-    }
-
-    match config.gpu_layers {
-        GpuLayers::Auto => {}
-        GpuLayers::All => {
-            cmd.arg("--gpu-layers").arg("-1");
-        }
-        GpuLayers::Count(count) => {
-            cmd.arg("--gpu-layers").arg(count.to_string());
+    // Only parameters stored on the preset are passed; anything omitted
+    // uses llama.cpp's own default.
+    for param in &config.cli_params {
+        cmd.arg(&param.flag);
+        if let Some(value) = &param.value
+            && !value.is_empty()
+        {
+            cmd.arg(value);
         }
     }
 
