@@ -1,4 +1,5 @@
 mod api;
+pub mod catalog;
 pub mod config;
 pub mod metrics;
 pub mod runtime;

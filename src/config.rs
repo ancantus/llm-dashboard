@@ -1,10 +1,17 @@
-use std::{env, io, io::Write, net::SocketAddr, path::PathBuf};
+use std::{
+    env, io,
+    io::Write,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
+const DEFAULT_INTERFACE: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 3000;
 const DEFAULT_LLAMA_HOST: &str = "0.0.0.0";
 const DEFAULT_LLAMA_PORT: u16 = 11434;
 
 pub struct AppConfig {
+    interface: IpAddr,
     port: u16,
     llama_host: String,
     llama_port: u16,
@@ -13,6 +20,8 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+        let interface =
+            env_or("LLM_DASHBOARD_INTERFACE", DEFAULT_INTERFACE.to_string())?.parse()?;
         let port = env_or("LLM_DASHBOARD_PORT", DEFAULT_PORT.to_string())?.parse()?;
         let llama_host = env_or("LLM_DASHBOARD_LLAMA_HOST", DEFAULT_LLAMA_HOST.to_string())?;
         let llama_port =
@@ -20,6 +29,7 @@ impl AppConfig {
         let llama_cache_dir = env_or("LLM_DASHBOARD_LLAMA_CACHE", String::new())?;
 
         Ok(Self {
+            interface,
             port,
             llama_host,
             llama_port,
@@ -45,6 +55,10 @@ impl AppConfig {
                     print_usage();
                     return Ok(true);
                 }
+                "--interface" => {
+                    let value = next_value(args, &mut i, &flag, inline_value)?;
+                    self.interface = parse_ip(&flag, &value)?;
+                }
                 "--port" => {
                     let value = next_value(args, &mut i, &flag, inline_value)?;
                     self.port = parse_port(&flag, &value)?;
@@ -67,7 +81,7 @@ impl AppConfig {
     }
 
     pub fn listen_address(&self) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], self.port))
+        SocketAddr::new(self.interface, self.port)
     }
 
     pub fn llama_host(&self) -> &str {
@@ -102,6 +116,13 @@ fn next_value(
     }
 }
 
+fn parse_ip(flag: &str, value: &str) -> Result<IpAddr, Box<dyn std::error::Error>> {
+    value
+        .parse::<IpAddr>()
+        .map_err(|_| format!("invalid value for {flag}: {value:?} (expected an IP address)"))
+        .map_err(Into::into)
+}
+
 fn parse_port(flag: &str, value: &str) -> Result<u16, Box<dyn std::error::Error>> {
     value
         .parse::<u16>()
@@ -118,9 +139,10 @@ pub fn write_usage<W: Write>(out: &mut W) -> io::Result<()> {
         out,
         "Usage: llm-dashboard [OPTIONS]\n\
          \n\
-         Local LLM dashboard. Binds to localhost and manages llama-server runs.\n\
+         Local LLM dashboard for managing llama-server runs.\n\
          \n\
          Options:\n\
+         \x20     --interface <HOST>   Dashboard bind address (default: {DEFAULT_INTERFACE}) [env: LLM_DASHBOARD_INTERFACE]\n\
          \x20     --port <PORT>        Dashboard listen port (default: {DEFAULT_PORT}) [env: LLM_DASHBOARD_PORT]\n\
          \x20     --llama-host <HOST>  Host llama-server binds on (default: {DEFAULT_LLAMA_HOST}) [env: LLM_DASHBOARD_LLAMA_HOST]\n\
          \x20     --llama-port <PORT>  Port llama-server listens on (default: {DEFAULT_LLAMA_PORT}) [env: LLM_DASHBOARD_LLAMA_PORT]\n\
