@@ -544,7 +544,7 @@ fn Dashboard(
                             </div>
                             <span id="metrics-updated" class="muted" style="margin: 0;"></span>
                         </div>
-                        <p class="muted" style="margin-top: 10px;">Scraped from llama-server <code>/metrics</code> while a preset runs. Samples are appended to a daily binary log under <code>logs/</code> beside the executable and deleted after seven days. Model stdout and stderr go to the daily model log in the same folder.</p>
+                        <p class="muted" style="margin-top: 10px;">Includes llama-server <code>/metrics</code>, host resource and pressure data, process-tree usage, and scrape/restart health while a preset runs. Some OS-specific readings may be blank. Samples are appended to a daily binary log under <code>logs/</code> beside the executable and deleted after seven days. Model stdout and stderr go to the daily model log in the same folder.</p>
                         <div class="table-wrap">
                             <table class="metrics-table" id="metrics-table" hidden>
                                 <thead id="metrics-head"></thead>
