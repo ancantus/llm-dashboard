@@ -719,6 +719,7 @@ fn proc_counter(contents: Option<&str>, key: &str) -> Option<u64> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn read_pressure_avg10(path: &str) -> Option<f64> {
     let contents = std::fs::read_to_string(path).ok()?;
     let line = contents.lines().find(|line| line.starts_with("some "))?;
