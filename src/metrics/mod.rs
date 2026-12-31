@@ -712,6 +712,7 @@ fn read_host_counters() -> HostCounters {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn proc_counter(contents: Option<&str>, key: &str) -> Option<u64> {
     contents?.lines().find_map(|line| {
         let (name, value) = line.split_once(' ')?;
@@ -841,6 +842,7 @@ fn read_linux_process_counters(pids: &std::collections::HashSet<Pid>) -> LinuxPr
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn proc_status_counter(contents: &str, key: &str) -> Option<u64> {
     contents.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -848,6 +850,7 @@ fn proc_status_counter(contents: &str, key: &str) -> Option<u64> {
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn process_faults(stat: &str) -> Option<(u64, u64)> {
     let fields = stat
         .get(stat.rfind(')')? + 1..)?
