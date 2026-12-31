@@ -405,7 +405,7 @@ impl SystemSampler {
         self.peak_process_rss = 0;
     }
 
-    fn sample(&mut self, process_id: Option<u32>) -> Vec<Option<f64>> {
+    fn sample(&mut self, process_id: Option<u32>, model_alias: &str) -> Vec<Option<f64>> {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.system.refresh_processes_specifics(
@@ -437,7 +437,7 @@ impl SystemSampler {
         });
         let min_disk_available = self.disks.iter().map(|disk| disk.available_space()).min();
         let disk_io = self.disk_io_metrics();
-        let process = self.process_metrics(process_id);
+        let process = self.process_metrics(process_id, model_alias);
         let load = system_load_average();
         let cpu_usage_max = self
             .system
@@ -573,7 +573,7 @@ impl SystemSampler {
         ]
     }
 
-    fn process_metrics(&mut self, process_id: Option<u32>) -> ProcessMetrics {
+    fn process_metrics(&mut self, process_id: Option<u32>, model_alias: &str) -> ProcessMetrics {
         let Some(root) = process_id.map(Pid::from_u32) else {
             return ProcessMetrics::default();
         };
@@ -582,6 +582,18 @@ impl SystemSampler {
             return ProcessMetrics::default();
         }
         let mut family = std::collections::HashSet::from([root]);
+        family.extend(processes.iter().filter_map(|(pid, process)| {
+            let name = process.name().to_string_lossy();
+            if !is_llama_server(&name) {
+                return None;
+            }
+            let command = process
+                .cmd()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            is_model_server(&name, &command, model_alias).then_some(*pid)
+        }));
         loop {
             let new_children: Vec<_> = processes
                 .iter()
@@ -640,6 +652,34 @@ impl SystemSampler {
         }
         result
     }
+}
+
+fn is_model_server(name: &str, command: &[String], model_alias: &str) -> bool {
+    if !is_llama_server(name) || model_alias.trim().is_empty() {
+        return false;
+    }
+
+    command.iter().enumerate().any(|(index, argument)| {
+        let aliases = if argument == "--alias" {
+            command.get(index + 1).map(String::as_str)
+        } else {
+            argument.strip_prefix("--alias=")
+        };
+        aliases.is_some_and(|aliases| {
+            aliases
+                .split(',')
+                .any(|alias| alias.trim() == model_alias.trim())
+        })
+    })
+}
+
+fn is_llama_server(name: &str) -> bool {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = name
+        .rsplit_once('.')
+        .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
+        .map_or(name, |(stem, _)| stem);
+    stem.eq_ignore_ascii_case("llama-server")
 }
 
 #[derive(Default)]
@@ -926,7 +966,7 @@ pub fn spawn_collector(
                     scrape_successes = scrape_successes.saturating_add(1);
                     let values = sample_values(
                         Some(&body),
-                        system_sampler.sample(status.process_id),
+                        system_sampler.sample(status.process_id, &preset_name),
                         &status,
                         true,
                         scrape_started.elapsed(),
@@ -951,7 +991,7 @@ pub fn spawn_collector(
                     );
                     let values = sample_values(
                         None,
-                        system_sampler.sample(status.process_id),
+                        system_sampler.sample(status.process_id, &preset_name),
                         &status,
                         false,
                         scrape_started.elapsed(),
