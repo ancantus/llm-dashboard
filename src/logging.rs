@@ -28,6 +28,7 @@ const OUTPUT_BUFFER_CAPACITY: usize = 1000;
 #[derive(Clone, Debug, Serialize)]
 pub struct OutputLine {
     pub seq: u64,
+    pub run_id: String,
     pub timestamp: String,
     pub stream: String,
     pub text: String,
@@ -48,9 +49,16 @@ impl OutputBuffer {
         }
     }
 
-    pub(crate) fn push(&mut self, stream: &str, text: &str, timestamp_ms: i64) -> OutputLine {
+    pub(crate) fn push(
+        &mut self,
+        run_id: &str,
+        stream: &str,
+        text: &str,
+        timestamp_ms: i64,
+    ) -> OutputLine {
         let line = OutputLine {
             seq: self.next_seq,
+            run_id: run_id.to_string(),
             timestamp: metrics::format_timestamp_ms(timestamp_ms),
             stream: stream.to_string(),
             text: text.to_string(),
@@ -61,6 +69,10 @@ impl OutputBuffer {
             self.lines.pop_front();
         }
         line
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.lines.clear();
     }
 
     /// Returns buffered lines with a sequence number above `after`,
@@ -80,6 +92,9 @@ pub(crate) struct DailyTextLog {
     dir: PathBuf,
     date: Option<String>,
     file: Option<tokio::fs::File>,
+    run_date: Option<String>,
+    run_id: Option<String>,
+    run_file: Option<tokio::fs::File>,
 }
 
 impl DailyTextLog {
@@ -88,10 +103,19 @@ impl DailyTextLog {
             dir,
             date: None,
             file: None,
+            run_date: None,
+            run_id: None,
+            run_file: None,
         }
     }
 
-    pub(crate) async fn write_line(&mut self, stream: &str, line: &str, timestamp_ms: i64) {
+    pub(crate) async fn write_line(
+        &mut self,
+        run_id: &str,
+        stream: &str,
+        line: &str,
+        timestamp_ms: i64,
+    ) {
         if line.trim().is_empty() {
             return;
         }
@@ -121,15 +145,43 @@ impl DailyTextLog {
                 }
             }
         }
+
+        if self.run_date.as_deref() != Some(today.as_str())
+            || self.run_id.as_deref() != Some(run_id)
+        {
+            self.run_date = Some(today.clone());
+            self.run_id = Some(run_id.to_string());
+            self.run_file = None;
+            let path = self.dir.join(metrics::run_log_filename(&today, run_id));
+            match tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .await
+            {
+                Ok(file) => self.run_file = Some(file),
+                Err(error) => {
+                    eprintln!("failed to open run log {}: {error}", path.display());
+                }
+            }
+        }
+
+        let text = format!(
+            "{} [{stream}] {line}\n",
+            metrics::format_timestamp_ms(timestamp_ms)
+        );
         if let Some(file) = self.file.as_mut() {
-            let text = format!(
-                "{} [{stream}] {line}\n",
-                metrics::format_timestamp_ms(timestamp_ms)
-            );
             if let Err(error) = file.write_all(text.as_bytes()).await {
                 eprintln!("failed to write model log: {error}");
             } else if let Err(error) = file.flush().await {
                 eprintln!("failed to flush model log: {error}");
+            }
+        }
+        if let Some(file) = self.run_file.as_mut() {
+            if let Err(error) = file.write_all(text.as_bytes()).await {
+                eprintln!("failed to write run log: {error}");
+            } else if let Err(error) = file.flush().await {
+                eprintln!("failed to flush run log: {error}");
             }
         }
     }

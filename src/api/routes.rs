@@ -70,6 +70,7 @@ pub fn router(
         .route("/api/metrics", get(metrics))
         .route("/api/metrics/export", get(export_metrics))
         .route("/api/logs", get(logs))
+        .route("/api/logs/download", get(download_run_logs))
         .with_state(state)
 }
 
@@ -194,6 +195,110 @@ async fn logs(
             .output_after(query.after.unwrap_or(0))
             .await,
     )
+}
+
+#[derive(serde::Deserialize)]
+struct LogDownloadQuery {
+    run_id: Option<String>,
+}
+
+async fn download_run_logs(
+    State(state): State<AppState>,
+    Query(query): Query<LogDownloadQuery>,
+) -> Result<Response<Body>, (StatusCode, String)> {
+    let requested_run_id = query
+        .run_id
+        .as_deref()
+        .map(|raw| {
+            Uuid::parse_str(raw)
+                .map(|id| id.to_string())
+                .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid run_id".to_string()))
+        })
+        .transpose()?;
+    let mut entries = tokio::fs::read_dir(&state.log_dir).await.map_err(|error| {
+        let status = if error.kind() == std::io::ErrorKind::NotFound {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        (status, error.to_string())
+    })?;
+    let mut run_files = Vec::new();
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    {
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let Some((date, raw_run_id)) = filename
+            .strip_prefix("model-")
+            .and_then(|name| name.strip_suffix(".log"))
+            .and_then(|name| name.split_once("-run-"))
+        else {
+            continue;
+        };
+        let Ok(run_id) = Uuid::parse_str(raw_run_id) else {
+            continue;
+        };
+        if date.len() != 10
+            || requested_run_id
+                .as_deref()
+                .is_some_and(|requested| requested != run_id.to_string())
+        {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .modified()
+            .unwrap_or(std::time::UNIX_EPOCH);
+        run_files.push((filename, entry.path(), run_id.to_string(), modified));
+    }
+
+    let run_id = if let Some(run_id) = requested_run_id {
+        run_id
+    } else {
+        run_files
+            .iter()
+            .max_by_key(|(_, _, _, modified)| *modified)
+            .map(|(_, _, run_id, _)| run_id.clone())
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "No run logs are available".to_string(),
+                )
+            })?
+    };
+    run_files.retain(|(_, _, file_run_id, _)| *file_run_id == run_id);
+    if run_files.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Run logs are not available".to_string(),
+        ));
+    }
+    run_files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut content = String::new();
+    for (_, path, _, _) in run_files {
+        content.push_str(
+            &tokio::fs::read_to_string(path)
+                .await
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?,
+        );
+    }
+    let mut response = Response::new(Body::from(content));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    let disposition =
+        HeaderValue::from_str(&format!("attachment; filename=\"llama-run-{run_id}.log\""))
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_DISPOSITION, disposition);
+    Ok(response)
 }
 
 #[derive(serde::Deserialize)]
@@ -502,7 +607,11 @@ fn Dashboard(
                                 <p class="eyebrow">MODEL OUTPUT</p>
                                 <h2>stdout and stderr</h2>
                             </div>
-                            <span class="muted" style="margin: 0;">Live tail, last 1000 lines. Scroll up to pause auto scroll.</span>
+                            <div class="log-actions">
+                                <span class="muted log-hint">Live tail, last 1000 lines</span>
+                                <button id="live-tail-btn" class="secondary" type="button" onclick="returnToLiveTail()" disabled>Back to live</button>
+                                <button class="secondary" type="button" onclick="downloadRunLogs()">Download full log</button>
+                            </div>
                         </div>
                         <div class="log-view" id="output-log">
                             <div class="empty-state" id="output-empty" style="margin: 0;">No model output yet. Start a preset.</div>
@@ -671,6 +780,10 @@ fn Dashboard(
                         const response = await fetch('/api/status');
                         if (response.ok) {
                             const status = await response.json();
+                            if (status.active_run_id) {
+                                if (displayedRunId && displayedRunId !== status.active_run_id) clearOutput();
+                                lastRunId = status.active_run_id;
+                            }
                             const statusEl = document.getElementById('runtime-status');
                             const statusTextEl = document.getElementById('runtime-status-text');
                             const runtimeLabelEl = document.getElementById('runtime-status-label');
@@ -993,11 +1106,43 @@ fn Dashboard(
                 let lastOutputSeq = 0;
                 let outputStarted = false;
                 let stickToBottom = true;
+                let displayedRunId = null;
+                let lastRunId = null;
                 const outputLogEl = document.getElementById('output-log');
                 if (outputLogEl) {
                     outputLogEl.addEventListener('scroll', () => {
                         stickToBottom = outputLogEl.scrollHeight - outputLogEl.scrollTop - outputLogEl.clientHeight < 48;
+                        const liveTailButton = document.getElementById('live-tail-btn');
+                        if (liveTailButton) liveTailButton.disabled = stickToBottom;
                     });
+                }
+                function clearOutput() {
+                    if (!outputLogEl) return;
+                    outputLogEl.replaceChildren();
+                    const empty = document.createElement('div');
+                    empty.id = 'output-empty';
+                    empty.className = 'empty-state';
+                    empty.textContent = 'Waiting for model output...';
+                    outputLogEl.append(empty);
+                    lastOutputSeq = 0;
+                    outputStarted = false;
+                    displayedRunId = null;
+                    stickToBottom = true;
+                    outputLogEl.scrollTop = outputLogEl.scrollHeight;
+                    const liveTailButton = document.getElementById('live-tail-btn');
+                    if (liveTailButton) liveTailButton.disabled = true;
+                }
+                function returnToLiveTail() {
+                    stickToBottom = true;
+                    if (outputLogEl) outputLogEl.scrollTop = outputLogEl.scrollHeight;
+                    const liveTailButton = document.getElementById('live-tail-btn');
+                    if (liveTailButton) liveTailButton.disabled = true;
+                }
+                function downloadRunLogs() {
+                    const url = lastRunId
+                        ? `/api/logs/download?run_id=${encodeURIComponent(lastRunId)}`
+                        : '/api/logs/download';
+                    window.location.href = url;
                 }
                 async function loadOutput() {
                     const view = document.getElementById('output-log');
@@ -1012,6 +1157,7 @@ fn Dashboard(
                             document.getElementById('output-empty')?.remove();
                         }
                         for (const line of lines) {
+                            if (displayedRunId === null) displayedRunId = line.run_id;
                             const row = document.createElement('div');
                             row.className = line.stream === 'stderr' ? 'log-line stderr' : 'log-line';
                             const stamp = document.createElement('span');
@@ -1046,65 +1192,73 @@ fn Dashboard(
 }
 
 const STYLES: &str = r#"
-    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #101315; color: #edf1ef; }
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #09090b; color: #fafafa; font-synthesis: none; --bg: #09090b; --panel: #111113; --panel-raised: #18181b; --border: #27272a; --muted: #a1a1aa; --accent: #a78bfa; --accent-strong: #7c3aed; }
     * { box-sizing: border-box; }
-    body { margin: 0; }
-    .page { width: min(1080px, calc(100% - 40px)); margin: 0 auto; padding: 44px 0 72px; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 50% -18%, #1d1630 0, transparent 48%), var(--bg); }
+    .page { width: min(1120px, calc(100% - 40px)); margin: 0 auto; padding: 48px 0 80px; }
     .topbar, .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
-    .topbar { margin-bottom: 32px; }
-    .eyebrow { margin: 0 0 8px; color: #8fa39a; font-size: 11px; font-weight: 700; letter-spacing: .14em; }
+    .topbar { margin-bottom: 30px; }
+    .eyebrow { margin: 0 0 8px; color: var(--accent); font-size: 11px; font-weight: 750; letter-spacing: .15em; }
     h1, h2, p { margin-top: 0; }
-    h1 { margin-bottom: 0; font-size: 30px; letter-spacing: -.04em; }
-    h2 { margin: 0; font-size: 18px; letter-spacing: -.02em; }
-    .status { display: inline-flex; align-items: center; gap: 9px; color: #c0cbc5; font-size: 13px; }
-    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #89948e; }
-    .panel { margin-top: 16px; padding: 22px; border: 1px solid #2a3430; border-radius: 12px; background: #171c1a; }
-    .muted { margin: 18px 0 0; color: #9eaaa4; font-size: 14px; }
-    button { padding: 9px 13px; border: 0; border-radius: 7px; background: #c4f36a; color: #18200f; font: inherit; font-size: 13px; font-weight: 700; }
-    button.secondary { border: 1px solid #39443f; background: #202724; color: #d6dfda; }
-    button:disabled { opacity: .45; }
-    .empty-state { margin-top: 20px; padding: 20px; border: 1px dashed #34413a; border-radius: 8px; color: #9eaaa4; font-size: 14px; }
+    h1 { margin-bottom: 0; font-size: 32px; letter-spacing: -.045em; }
+    h2 { margin: 0; font-size: 18px; letter-spacing: -.025em; }
+    .status { display: inline-flex; align-items: center; gap: 9px; padding: 8px 11px; border: 1px solid var(--border); border-radius: 999px; background: #111113; color: #d4d4d8; font-size: 12px; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #71717a; box-shadow: 0 0 12px currentColor; }
+    .panel { margin-top: 14px; padding: 22px; border: 1px solid var(--border); border-radius: 12px; background: linear-gradient(145deg, #141416, #101012 75%); box-shadow: 0 10px 32px #00000020; }
+    .muted { margin: 16px 0 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+    button { padding: 9px 13px; border: 1px solid transparent; border-radius: 7px; background: var(--accent-strong); color: #fff; font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; transition: background .15s, border-color .15s, transform .15s; }
+    button:hover:not(:disabled) { background: #6d28d9; transform: translateY(-1px); }
+    button.secondary { border-color: #3f3f46; background: #1c1c20; color: #e4e4e7; }
+    button.secondary:hover:not(:disabled) { border-color: #71717a; background: #27272a; }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:disabled { opacity: .48; cursor: not-allowed; }
+    .empty-state { margin-top: 20px; padding: 20px; border: 1px dashed #3f3f46; border-radius: 8px; color: var(--muted); font-size: 13px; }
     .metrics-updated { text-align: right; font-size: 12px; }
     .metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; margin-top: 18px; }
-    .chart-card { min-width: 0; padding: 14px; border: 1px solid #2a3430; border-radius: 9px; background: #111614; }
+    .chart-card { min-width: 0; padding: 14px; border: 1px solid var(--border); border-radius: 9px; background: #0e0e10; }
     .chart-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
     .chart-heading h3 { margin: 0; font-size: 14px; }
-    .chart-unit { color: #8fa39a; font-size: 11px; }
+    .chart-unit { color: var(--muted); font-size: 11px; }
     .chart-card svg { display: block; width: 100%; height: auto; margin-top: 10px; overflow: visible; }
-    .chart-gridline { stroke: #2a3430; stroke-width: 1; }
-    .chart-axis, .chart-empty { fill: #899a91; font: 10px ui-sans-serif, system-ui, sans-serif; }
+    .chart-gridline { stroke: #27272a; stroke-width: 1; }
+    .chart-axis, .chart-empty { fill: #a1a1aa; font: 10px ui-sans-serif, system-ui, sans-serif; }
     .chart-empty { font-size: 12px; }
-    .chart-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; color: #b9c5bf; font-size: 11px; }
+    .chart-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; color: #d4d4d8; font-size: 11px; }
     .chart-legend span { display: inline-flex; align-items: center; gap: 5px; }
     .chart-legend i { width: 7px; height: 7px; border-radius: 50%; }
-    .chart-status { margin: 10px 0 0; color: #b9c5bf; font-size: 11px; }
-    .scrape-health { margin: 10px 0 0; color: #9eaaa4; font-size: 11px; }
-    .scrape-health.healthy { color: #c4f36a; }
-    .scrape-health.unhealthy { color: #ffc1b8; }
-    .log-view { margin-top: 18px; height: 320px; overflow-y: auto; padding: 14px; border: 1px solid #26302b; border-radius: 8px; background: #0d100f; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; }
-    .log-line { white-space: pre-wrap; overflow-wrap: anywhere; color: #c0cbc5; }
-    .log-line.stderr { color: #ffc1b8; }
-    .log-ts { color: #5f6f68; }
+    .chart-status { margin: 10px 0 0; color: #d4d4d8; font-size: 11px; }
+    .scrape-health { margin: 10px 0 0; color: var(--muted); font-size: 11px; }
+    .scrape-health.healthy { color: #a3e635; }
+    .scrape-health.unhealthy { color: #fda4af; }
+    .log-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .log-hint { margin: 0 4px 0 0; font-size: 11px; }
+    .log-view { margin-top: 16px; height: 340px; overflow-y: auto; padding: 14px; border: 1px solid #29292e; border-radius: 8px; background: #09090b; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.6; scrollbar-color: #3f3f46 #09090b; }
+    .log-line { white-space: pre-wrap; overflow-wrap: anywhere; color: #d4d4d8; }
+    .log-line.stderr { color: #fda4af; }
+    .log-ts { color: #71717a; }
     .export-form { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; }
     .preset-list { display: grid; gap: 12px; margin-top: 18px; }
-    .preset-card { display: flex; justify-content: space-between; gap: 16px; padding: 16px; border: 1px solid #303b35; border-radius: 8px; }
+    .preset-card { display: flex; justify-content: space-between; gap: 16px; padding: 16px; border: 1px solid #2e2e33; border-radius: 8px; background: #111113; }
     .preset-card h3 { margin: 0 0 8px; font-size: 16px; }
     .preset-actions { display: flex; align-items: flex-start; gap: 8px; }
-    button.danger { padding: 9px 13px; border: 1px solid #68403b; border-radius: 7px; background: #392321; color: #ffc1b8; font: inherit; font-size: 13px; font-weight: 700; }
-    .detail { margin: 7px 0 0; color: #9eaaa4; font-size: 12px; overflow-wrap: anywhere; }
+    button.danger { padding: 9px 13px; border: 1px solid #7f1d36; border-radius: 7px; background: #2a1019; color: #fda4af; font: inherit; font-size: 13px; font-weight: 650; }
+    button.danger:hover:not(:disabled) { border-color: #be123c; background: #3f1022; }
+    .detail { margin: 7px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
     form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
-    fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; grid-column: 1 / -1; min-width: 0; padding: 14px; border: 1px solid #303b35; border-radius: 8px; }
+    fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; grid-column: 1 / -1; min-width: 0; padding: 14px; border: 1px solid #303036; border-radius: 8px; }
     #environment-rows, #cli-rows { display: grid; gap: 8px; grid-column: 1 / -1; }
     .environment-row, .cli-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; }
     .cli-help, .env-help { grid-column: 1 / -1; }
-    .cli-help.error, .env-help.error { color: #e06c73; }
-    input.invalid { border-color: #e06c73; }
+    .cli-help.error, .env-help.error { color: #fb7185; }
+    input.invalid { border-color: #fb7185; }
     input:disabled { opacity: .45; }
-    legend { padding: 0 6px; color: #d6dfda; font-size: 13px; font-weight: 700; }
-    label { display: grid; gap: 6px; color: #aebbb4; font-size: 12px; }
-    input, textarea, select { width: 100%; padding: 9px; border: 1px solid #39443f; border-radius: 6px; background: #101513; color: #edf1ef; font: inherit; }
-    small { color: #8fa39a; font-size: 11px; }
+    legend { padding: 0 6px; color: #e4e4e7; font-size: 13px; font-weight: 650; }
+    label { display: grid; gap: 6px; color: #d4d4d8; font-size: 12px; }
+    input, textarea, select { width: 100%; padding: 9px; border: 1px solid #3f3f46; border-radius: 6px; background: #0d0d0f; color: #fafafa; font: inherit; }
+    input::placeholder { color: #71717a; }
+    small { color: var(--muted); font-size: 11px; }
     textarea { min-height: 70px; }
     form button { align-self: end; }
-    @media (max-width: 560px) { .page { width: min(100% - 24px, 1080px); padding-top: 28px; } .panel { padding: 16px; } h1 { font-size: 25px; } }
+    @media (max-width: 720px) { .section-heading { align-items: flex-start; flex-direction: column; } .log-actions { width: 100%; justify-content: flex-start; flex-wrap: wrap; } .log-hint { width: 100%; } .preset-card { flex-direction: column; } .preset-actions { flex-wrap: wrap; } }
+    @media (max-width: 560px) { .page { width: min(100% - 24px, 1120px); padding-top: 28px; } .panel { padding: 16px; } h1 { font-size: 26px; } .topbar { align-items: flex-start; flex-direction: column; gap: 14px; } form, fieldset { grid-template-columns: 1fr; } .environment-row, .cli-row { grid-template-columns: 1fr; } .cli-help, .env-help { grid-column: auto; } }
 "#;

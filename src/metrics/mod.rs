@@ -1760,6 +1760,10 @@ pub fn model_log_filename(date: &str) -> String {
     format!("model-{date}.log")
 }
 
+pub fn run_log_filename(date: &str, run_id: &str) -> String {
+    format!("model-{date}-run-{run_id}.log")
+}
+
 /// Deletes daily log files dated `LOG_RETENTION_DAYS` or more before
 /// `today_date` (YYYY-MM-DD). Files with unrecognised names are kept.
 pub fn prune_old_logs(dir: &Path, today_date: &str) {
@@ -1796,6 +1800,7 @@ fn log_filename_date(name: &str) -> Option<String> {
             .or_else(|| rest.strip_suffix(".csv"))
     } else if let Some(rest) = name.strip_prefix("model-") {
         rest.strip_suffix(".log")
+            .map(|name| name.split_once("-run-").map_or(name, |(date, _)| date))
     } else {
         None
     }?;
