@@ -21,7 +21,7 @@ Anyone on the user's Tailscale tailnet can control the dashboard. The recommende
 
 - Show CPU, memory, GPU, VRAM, and disk activity when the operating system or supported tools expose them.
 - Prioritize Windows support and NVIDIA GPU and VRAM telemetry.
-- Enable and scrape `llama-server`'s Prometheus `/metrics` endpoint at a configurable interval (default 60 seconds, matching the prototype collector). Store a selected set of metrics that helps compare inference configurations:
+- Enable and scrape `llama-server`'s Prometheus `/metrics` endpoint at a configurable interval (default five seconds). Store a selected set of metrics that helps compare inference configurations:
   - Prompt work: `prompt_tokens_total`, `prompt_tokens_cached_total`, and `prompt_seconds_total`.
   - Generation work: `tokens_predicted_total` and `tokens_predicted_seconds_total`.
   - Load and throughput: `prompt_tokens_seconds`, `predicted_tokens_seconds`, `requests_processing`, and `requests_deferred`.
@@ -33,6 +33,8 @@ Anyone on the user's Tailscale tailnet can control the dashboard. The recommende
 - Associate each sample and inference measurement with the active preset and run. Save an exact preset snapshot at run start so later preset edits do not change historical comparisons.
 - Append samples to a daily binary log file beside the executable. Each day file carries a checkpoint index so reads can seek by time instead of scanning the whole day, stores values as deltas against the previous sample of the same run, and records the run and preset name once per run. Delete day files older than seven days. Append model stdout and stderr to a daily text log in the same directory.
 - Mark metrics as unavailable when the host or runtime does not expose them. Missing telemetry must not appear as zero usage.
+- Show a live operational dashboard with separate prompt and generation throughput, request load, CPU and memory pressure, host and model disk activity, disk latency, and stability events. Show only the latest run in the charts.
+- Report OS-level disk I/O as workload activity. Do not present it as SSD wear or remaining life.
 
 ## HTTP API and UI
 

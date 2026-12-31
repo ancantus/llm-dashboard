@@ -540,17 +540,12 @@ fn Dashboard(
                         <div class="section-heading">
                             <div>
                                 <p class="eyebrow">METRICS</p>
-                                <h2>Recent samples</h2>
+                                <h2>Live metrics</h2>
                             </div>
-                            <span id="metrics-updated" class="muted" style="margin: 0;"></span>
+                            <span id="metrics-updated" class="muted metrics-updated" style="margin: 0;">Waiting for samples</span>
                         </div>
-                        <p class="muted" style="margin-top: 10px;">Includes llama-server <code>/metrics</code>, host resource and pressure data, process-tree usage, and scrape/restart health while a preset runs. Some OS-specific readings may be blank. Samples are appended to a daily binary log under <code>logs/</code> beside the executable and deleted after seven days. Model stdout and stderr go to the daily model log in the same folder.</p>
-                        <div class="table-wrap">
-                            <table class="metrics-table" id="metrics-table" hidden>
-                                <thead id="metrics-head"></thead>
-                                <tbody id="metrics-body"></tbody>
-                            </table>
-                        </div>
+                        <p class="muted" style="margin-top: 10px;">Charts show up to 100 samples from the latest run. New samples are collected every five seconds by default. GPU utilization and VRAM are not collected yet. Disk activity is OS-reported workload I/O, not SSD wear or remaining life. Windows process I/O may include non-disk activity.</p>
+                        <div class="metrics-grid" id="metrics-grid" hidden></div>
                         <div class="empty-state" id="metrics-empty">No metrics samples yet. Start a preset to record samples here.</div>
                         <form method="GET" action="/api/metrics/export" class="export-form">
                             <label>From (UTC)<input type="datetime-local" name="from" required/></label>
@@ -776,6 +771,202 @@ fn Dashboard(
                     }
                 }
                 let lastMetricsSignature = '';
+                const metricCharts = [
+                    { title: 'Generation speed', unit: 'tokens/s', series: [
+                        { metric: 'predicted_tokens_seconds', label: 'Generated', color: '#c4f36a' },
+                    ] },
+                    { title: 'Prompt processing speed', unit: 'tokens/s', series: [
+                        { metric: 'prompt_tokens_seconds', label: 'Prompt', color: '#67c8b6' },
+                    ] },
+                    { title: 'Request queue', unit: 'requests', series: [
+                        { metric: 'requests_processing', label: 'Processing', color: '#c4f36a' },
+                        { metric: 'requests_deferred', label: 'Deferred', color: '#f0a663' },
+                    ] },
+                    { title: 'CPU usage', unit: '%', series: [
+                        { metric: 'system_cpu_usage_percent', label: 'System', color: '#c4f36a' },
+                        { metric: 'process_cpu_usage_percent', label: 'Model process', color: '#67c8b6' },
+                    ] },
+                    { title: 'Model memory', unit: 'GiB', series: [
+                        { metric: 'process_memory_rss_bytes', label: 'Resident', color: '#c4f36a', scale: 1 / 1073741824 },
+                        { metric: 'process_peak_rss_bytes', label: 'Peak resident', color: '#67c8b6', scale: 1 / 1073741824 },
+                    ] },
+                    { title: 'Host memory', unit: 'GiB', series: [
+                        { metric: 'system_memory_used_bytes', label: 'Used', color: '#c4f36a', scale: 1 / 1073741824 },
+                        { metric: 'system_memory_available_bytes', label: 'Available', color: '#67c8b6', scale: 1 / 1073741824 },
+                    ] },
+                    { title: 'Memory pressure', unit: '%', series: [
+                        { derived: 'swap_used_percent', label: 'Swap used', color: '#f0a663' },
+                        { metric: 'system_memory_pressure_avg10_percent', label: 'Pressure average', color: '#c4f36a' },
+                    ] },
+                    { title: 'Host disk activity', unit: 'MiB/s', series: [
+                        { metric: 'system_disk_read_bytes', label: 'Read', color: '#c4f36a', rate: 'interval' },
+                        { metric: 'system_disk_written_bytes', label: 'Written', color: '#f0a663', rate: 'interval' },
+                    ] },
+                    { title: 'Model disk activity', unit: 'MiB/s', series: [
+                        { metric: 'process_disk_read_bytes', label: 'Read', color: '#c4f36a', rate: 'interval' },
+                        { metric: 'process_disk_written_bytes', label: 'Written', color: '#f0a663', rate: 'interval' },
+                    ] },
+                    { title: 'Disk latency', unit: 'ms', series: [
+                        { metric: 'system_disk_read_latency_ms', label: 'Read', color: '#c4f36a' },
+                        { metric: 'system_disk_write_latency_ms', label: 'Write', color: '#f0a663' },
+                    ], statusMetric: 'system_disk_io_queue_depth', statusLabel: 'I/O queue depth' },
+                    { title: 'Stability events per sample', unit: 'events', series: [
+                        { metric: 'kv_preemptions_total', label: 'KV preemptions', color: '#f0a663', rate: 'counter' },
+                        { metric: 'process_restart_count', label: 'Restarts', color: '#ffc1b8', rate: 'counter' },
+                        { metric: 'process_cgroup_oom_kills_total', label: 'Model OOM kills', color: '#e06c73', rate: 'counter' },
+                        { metric: 'llama_metrics_scrape_failures_total', label: 'Scrape failures', color: '#67c8b6', rate: 'counter' },
+                    ], scrapeHealth: true },
+                ];
+                const svgNamespace = 'http://www.w3.org/2000/svg';
+                function formatMetric(value) {
+                    if (value === null || !Number.isFinite(value)) return 'No data';
+                    return Intl.NumberFormat(undefined, { maximumFractionDigits: value < 10 ? 2 : 1 }).format(value);
+                }
+                function makeSvgElement(name, attributes = {}) {
+                    const element = document.createElementNS(svgNamespace, name);
+                    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+                    return element;
+                }
+                function latestFiniteIndex(values) {
+                    for (let i = values.length - 1; i >= 0; i--) {
+                        if (Number.isFinite(values[i])) return i;
+                    }
+                    return -1;
+                }
+                function metricSeriesValues(data, series) {
+                    if (series.derived === 'swap_used_percent') {
+                        const usedIndex = data.metrics.indexOf('system_swap_used_bytes');
+                        const totalIndex = data.metrics.indexOf('system_swap_total_bytes');
+                        return data.samples.map(sample => {
+                            const used = sample.values[usedIndex];
+                            const total = sample.values[totalIndex];
+                            return Number.isFinite(used) && Number.isFinite(total) && total > 0 ? used / total * 100 : null;
+                        });
+                    }
+                    const index = data.metrics.indexOf(series.metric);
+                    if (index < 0) return data.samples.map(() => null);
+                    const raw = data.samples.map(sample => {
+                        const value = sample.values[index];
+                        return value === null || value === undefined || !Number.isFinite(value) ? null : value;
+                    });
+                    if (series.rate) {
+                        return raw.map((value, i) => {
+                            if (i === 0 || value === null || raw[i - 1] === null) return null;
+                            const seconds = (Date.parse(data.samples[i].timestamp) - Date.parse(data.samples[i - 1].timestamp)) / 1000;
+                            if (!Number.isFinite(seconds) || seconds <= 0) return null;
+                            const amount = series.rate === 'counter' ? Math.max(0, value - raw[i - 1]) : Math.max(0, value);
+                            return series.rate === 'interval' ? amount / seconds / 1048576 : amount;
+                        });
+                    }
+                    return raw.map(value => value === null ? null : value * (series.scale ?? 1));
+                }
+                function drawMetricChart(svg, seriesData, samples) {
+                    const width = 480, height = 150, left = 42, right = 8, top = 8, bottom = 24;
+                    const plotWidth = width - left - right, plotHeight = height - top - bottom;
+                    const values = seriesData.flatMap(series => series.values.filter(Number.isFinite));
+                    if (!values.length) {
+                        const label = makeSvgElement('text', { x: left, y: height / 2, class: 'chart-empty' });
+                        label.textContent = 'No samples available for these metrics';
+                        svg.append(label);
+                        return;
+                    }
+                    const max = Math.max(...values, 0);
+                    const min = Math.min(...values, 0);
+                    const range = max - min || 1;
+                    for (let i = 0; i <= 2; i++) {
+                        const y = top + plotHeight * i / 2;
+                        svg.append(makeSvgElement('line', { x1: left, x2: width - right, y1: y, y2: y, class: 'chart-gridline' }));
+                        const axis = makeSvgElement('text', { x: left - 7, y: y + 4, 'text-anchor': 'end', class: 'chart-axis' });
+                        axis.textContent = formatMetric(max - range * i / 2);
+                        svg.append(axis);
+                    }
+                    for (const series of seriesData) {
+                        let path = '';
+                        let active = false;
+                        series.values.forEach((value, i) => {
+                            if (!Number.isFinite(value)) {
+                                active = false;
+                                return;
+                            }
+                            const x = left + (series.values.length > 1 ? plotWidth * i / (series.values.length - 1) : plotWidth);
+                            const y = top + (max - value) / range * plotHeight;
+                            path += `${active ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)} `;
+                            active = true;
+                        });
+                        svg.append(makeSvgElement('path', { d: path.trim(), fill: 'none', stroke: series.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+                        const lastIndex = latestFiniteIndex(series.values);
+                        if (lastIndex >= 0) {
+                            const value = series.values[lastIndex];
+                            const x = left + (series.values.length > 1 ? plotWidth * lastIndex / (series.values.length - 1) : plotWidth);
+                            const y = top + (max - value) / range * plotHeight;
+                            svg.append(makeSvgElement('circle', { cx: x, cy: y, r: 3, fill: series.color }));
+                        }
+                    }
+                    const first = dataTimestamp(samples, 0);
+                    const last = dataTimestamp(samples, samples.length - 1);
+                    const firstLabel = makeSvgElement('text', { x: left, y: height - 4, class: 'chart-axis' });
+                    firstLabel.textContent = first;
+                    const lastLabel = makeSvgElement('text', { x: width - right, y: height - 4, 'text-anchor': 'end', class: 'chart-axis' });
+                    lastLabel.textContent = last;
+                    svg.append(firstLabel, lastLabel);
+                }
+                function dataTimestamp(samples, index) {
+                    if (!samples?.length) return '';
+                    const timestamp = samples[Math.max(0, Math.min(index, samples.length - 1))]?.timestamp;
+                    return timestamp ? new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+                }
+                function renderMetricCharts(data) {
+                    const grid = document.getElementById('metrics-grid');
+                    if (!grid) return;
+                    grid.replaceChildren();
+                    for (const definition of metricCharts) {
+                        const card = document.createElement('article');
+                        card.className = 'chart-card';
+                        const heading = document.createElement('div');
+                        heading.className = 'chart-heading';
+                        const title = document.createElement('h3');
+                        title.textContent = definition.title;
+                        const unit = document.createElement('span');
+                        unit.className = 'chart-unit';
+                        unit.textContent = definition.unit;
+                        heading.append(title, unit);
+                        const seriesData = definition.series.map(series => ({
+                            ...series,
+                            values: metricSeriesValues(data, series),
+                        }));
+                        const legend = document.createElement('div');
+                        legend.className = 'chart-legend';
+                        for (const series of seriesData) {
+                            const item = document.createElement('span');
+                            const swatch = document.createElement('i');
+                            swatch.style.backgroundColor = series.color;
+                            const latestIndex = latestFiniteIndex(series.values);
+                            const latest = latestIndex < 0 ? null : series.values[latestIndex];
+                            item.append(swatch, document.createTextNode(`${series.label} ${formatMetric(latest)}`));
+                            legend.append(item);
+                        }
+                        const svg = makeSvgElement('svg', { viewBox: '0 0 480 150', role: 'img', 'aria-label': `${definition.title} over recent samples` });
+                        drawMetricChart(svg, seriesData, data.samples);
+                        card.append(heading, svg, legend);
+                        if (definition.statusMetric) {
+                            const statusIndex = data.metrics.indexOf(definition.statusMetric);
+                            const statusValue = statusIndex < 0 ? null : data.samples.at(-1).values[statusIndex];
+                            const status = document.createElement('p');
+                            status.className = 'chart-status';
+                            status.textContent = `${definition.statusLabel}: ${formatMetric(statusValue)}`;
+                            card.append(status);
+                        }
+                        if (definition.scrapeHealth && data.samples.length) {
+                            const successIndex = data.metrics.indexOf('llama_metrics_scrape_success');
+                            const success = successIndex < 0 ? null : data.samples.at(-1).values[successIndex];
+                            const health = document.createElement('p');
+                            health.className = `scrape-health ${success === 1 ? 'healthy' : success === 0 ? 'unhealthy' : ''}`;
+                            health.textContent = success === 1 ? 'Last scrape succeeded' : success === 0 ? 'Last scrape failed' : 'Scrape status unavailable';
+                            card.append(health);
+                        }
+                        grid.append(card);
+                    }
+                }
                 async function loadMetrics() {
                     try {
                         const response = await fetch('/api/metrics?limit=100');
@@ -784,35 +975,17 @@ fn Dashboard(
                         const signature = JSON.stringify(data);
                         if (signature === lastMetricsSignature) return;
                         lastMetricsSignature = signature;
-                        const table = document.getElementById('metrics-table');
-                        const head = document.getElementById('metrics-head');
-                        const body = document.getElementById('metrics-body');
+                        const grid = document.getElementById('metrics-grid');
                         const empty = document.getElementById('metrics-empty');
                         const updated = document.getElementById('metrics-updated');
-                        if (!table || !head || !body || !empty) return;
-                        head.replaceChildren();
-                        body.replaceChildren();
-                        const headRow = document.createElement('tr');
-                        ['timestamp', 'run_id', 'preset_name', ...data.metrics].forEach(name => {
-                            const cell = document.createElement('th');
-                            cell.textContent = name;
-                            headRow.append(cell);
-                        });
-                        head.append(headRow);
-                        [...data.samples].reverse().forEach(sample => {
-                            const row = document.createElement('tr');
-                            const cells = [sample.timestamp, sample.run_id, sample.preset_name, ...sample.values.map(value => value === null || value === undefined ? '' : String(value))];
-                            cells.forEach(text => {
-                                const cell = document.createElement('td');
-                                cell.textContent = text;
-                                row.append(cell);
-                            });
-                            body.append(row);
-                        });
-                        const hasSamples = data.samples.length > 0;
-                        table.hidden = !hasSamples;
+                        if (!grid || !empty) return;
+                        const latestRunId = data.samples.at(-1)?.run_id;
+                        const runSamples = latestRunId ? data.samples.filter(sample => sample.run_id === latestRunId) : [];
+                        const hasSamples = runSamples.length > 0;
+                        grid.hidden = !hasSamples;
                         empty.hidden = hasSamples;
-                        if (updated) updated.textContent = hasSamples ? `Last sampled ${data.samples[data.samples.length - 1].timestamp}` : '';
+                        if (hasSamples) renderMetricCharts({ ...data, samples: runSamples });
+                        if (updated) updated.textContent = hasSamples ? `Latest sample ${new Date(runSamples.at(-1).timestamp).toLocaleTimeString()} · refreshes every 5 seconds` : 'Waiting for samples';
                     } catch (e) {
                         console.error('Failed to fetch metrics:', e);
                     }
@@ -891,10 +1064,23 @@ const STYLES: &str = r#"
     button.secondary { border: 1px solid #39443f; background: #202724; color: #d6dfda; }
     button:disabled { opacity: .45; }
     .empty-state { margin-top: 20px; padding: 20px; border: 1px dashed #34413a; border-radius: 8px; color: #9eaaa4; font-size: 14px; }
-    .table-wrap { margin-top: 18px; overflow-x: auto; }
-    .metrics-table { width: 100%; border-collapse: collapse; font-size: 12px; color: #c0cbc5; }
-    .metrics-table th, .metrics-table td { padding: 7px 9px; border-bottom: 1px solid #26302b; text-align: left; white-space: nowrap; }
-    .metrics-table th { color: #8fa39a; font-weight: 700; }
+    .metrics-updated { text-align: right; font-size: 12px; }
+    .metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; margin-top: 18px; }
+    .chart-card { min-width: 0; padding: 14px; border: 1px solid #2a3430; border-radius: 9px; background: #111614; }
+    .chart-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .chart-heading h3 { margin: 0; font-size: 14px; }
+    .chart-unit { color: #8fa39a; font-size: 11px; }
+    .chart-card svg { display: block; width: 100%; height: auto; margin-top: 10px; overflow: visible; }
+    .chart-gridline { stroke: #2a3430; stroke-width: 1; }
+    .chart-axis, .chart-empty { fill: #899a91; font: 10px ui-sans-serif, system-ui, sans-serif; }
+    .chart-empty { font-size: 12px; }
+    .chart-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; color: #b9c5bf; font-size: 11px; }
+    .chart-legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .chart-legend i { width: 7px; height: 7px; border-radius: 50%; }
+    .chart-status { margin: 10px 0 0; color: #b9c5bf; font-size: 11px; }
+    .scrape-health { margin: 10px 0 0; color: #9eaaa4; font-size: 11px; }
+    .scrape-health.healthy { color: #c4f36a; }
+    .scrape-health.unhealthy { color: #ffc1b8; }
     .log-view { margin-top: 18px; height: 320px; overflow-y: auto; padding: 14px; border: 1px solid #26302b; border-radius: 8px; background: #0d100f; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; }
     .log-line { white-space: pre-wrap; overflow-wrap: anywhere; color: #c0cbc5; }
     .log-line.stderr { color: #ffc1b8; }

@@ -15,7 +15,7 @@ Run `llm-dashboard --help` for all options. Host-level settings can be passed as
 - `--llama-host` / `LLM_DASHBOARD_LLAMA_HOST` — host `llama serve` binds on (default `0.0.0.0`).
 - `--llama-port` / `LLM_DASHBOARD_LLAMA_PORT` — port `llama serve` listens on (default `11434`).
 - `--llama-cache` / `LLM_DASHBOARD_LLAMA_CACHE` — model cache directory passed to `llama serve` as `LLAMA_CACHE` (default: inherit the dashboard environment).
-- `--metrics-interval` / `LLM_DASHBOARD_METRICS_INTERVAL` — seconds between scrapes of the llama.cpp `/metrics` endpoint while a preset runs (default `60`).
+- `--metrics-interval` / `LLM_DASHBOARD_METRICS_INTERVAL` — seconds between scrapes of the llama.cpp `/metrics` endpoint while a preset runs (default `5`).
 - `--verbose` / `-v` / `LLM_DASHBOARD_VERBOSE` — also echo model stdout and stderr to the dashboard terminal. Without it, model output goes only to the daily model log and the dashboard output panel (default false).
 
 The app serves a starter Leptos dashboard at `/`. Its controls are placeholders. The current API routes are:
@@ -23,7 +23,7 @@ The app serves a starter Leptos dashboard at `/`. Its controls are placeholders.
 - `GET /` renders the dashboard shell.
 - `GET /api/health` reports that the server is responding.
 - `GET /api/status` reports the initial stopped process state.
-- `GET /api/metrics?limit=100&run_id=<id>` returns the most recent samples from the daily metrics logs, oldest first. `limit` defaults to 100 and is capped at 1000. The dashboard shows these samples as a table and refreshes it every five seconds.
+- `GET /api/metrics?limit=100&run_id=<id>` returns the most recent samples from the daily metrics logs, oldest first. `limit` defaults to 100 and is capped at 1000. The dashboard shows live charts for generation and prompt speed, request load, CPU and memory pressure, disk activity and latency, and stability events. It polls for new samples every five seconds.
 - `GET /api/metrics/export?from=<time>&to=<time>&format=csv|json&run_id=<id>` downloads every retained sample inside the inclusive UTC range. Bounds accept unix milliseconds, a date, or a date time such as `2026-12-30T10:44` or `2026-12-30T10:44:16Z`. A date only `to` bound covers that whole UTC day, and omitted bounds are open. The dashboard metrics panel has range pickers and a download button for this endpoint.
 - `GET /api/logs?after=<seq>` returns buffered model stdout and stderr lines with sequence numbers above `after`, oldest first. The dashboard polls it every second for the live output panel. The buffer keeps the most recent 1000 lines in memory and does not survive a dashboard restart.
 
@@ -45,4 +45,4 @@ GitHub Actions runs formatting, tests, Clippy, and release builds on Linux and W
 - `src/storage` opens SQLite and applies migrations.
 - `migrations` contains versioned SQLite migrations.
 
-Host metrics are collected alongside llama.cpp metrics. Metric history has no charts yet; the dashboard shows recent samples as a table while data collection runs.
+Host metrics are collected alongside llama.cpp metrics. The dashboard charts recent inference throughput, request load, host and process resources, disk activity, disk latency, and runtime stability.

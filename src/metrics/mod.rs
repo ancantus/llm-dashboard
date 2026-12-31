@@ -15,9 +15,8 @@ use crate::{
     storage::{SqlitePool, presets},
 };
 
-/// Default scrape interval. Matches the prototype PowerShell collector.
-/// The dashboard config can override it with `--metrics-interval`.
-pub const SCRAPE_INTERVAL: Duration = Duration::from_secs(60);
+/// Default scrape interval. The dashboard config can override it with `--metrics-interval`.
+pub const SCRAPE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Daily log files older than this many days are deleted.
 pub const LOG_RETENTION_DAYS: i64 = 7;
@@ -212,6 +211,9 @@ pub fn parse_metrics(body: &str) -> Vec<Option<f64>> {
 
 fn parse_metric(body: &str, name: &str) -> Option<f64> {
     let prefix = format!("llamacpp:{name}");
+    let aggregate = matches!(name, "requests_processing" | "requests_deferred");
+    let mut total = 0.0;
+    let mut found = false;
     for line in body.lines() {
         let Some(rest) = line.strip_prefix(&prefix) else {
             continue;
@@ -231,10 +233,15 @@ fn parse_metric(body: &str, name: &str) -> Option<f64> {
         if let Some(token) = rest.split_whitespace().next()
             && let Ok(value) = token.parse::<f64>()
         {
-            return Some(value);
+            if aggregate {
+                total += value;
+                found = true;
+            } else {
+                return Some(value);
+            }
         }
     }
-    None
+    found.then_some(total)
 }
 
 /// Fetches `/metrics` from `host:port` with a raw TCP request,
