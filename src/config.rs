@@ -10,7 +10,7 @@ const DEFAULT_INTERFACE: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 3000;
 const DEFAULT_LLAMA_HOST: &str = "0.0.0.0";
 const DEFAULT_LLAMA_PORT: u16 = 11434;
-const DEFAULT_METRICS_INTERVAL_SECS: u64 = 60;
+const DEFAULT_METRICS_INTERVAL_SECS: u64 = 5;
 
 pub struct AppConfig {
     interface: IpAddr,

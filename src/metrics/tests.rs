@@ -9,6 +9,8 @@ llamacpp:prompt_seconds_total 1.25e2
 llamacpp:tokens_predicted_total 5678
 llamacpp:tokens_predicted_seconds_total 42.5
 llamacpp:requests_processing{slot=\"1\"} 2
+llamacpp:requests_processing{slot=\"2\"} 3
+llamacpp:requests_deferred{slot=\"1\"} 4
 llamacpp:n_tokens_max 8192
 llamacpp:kv_preemptions_total 3
 ";
@@ -43,7 +45,8 @@ fn parses_selected_metrics_in_order() {
     assert_eq!(values[4], Some(42.5));
     // Absent metrics stay unavailable instead of reading as zero.
     assert_eq!(values[5], None);
-    assert_eq!(values[7], Some(2.0));
+    assert_eq!(values[7], Some(5.0));
+    assert_eq!(values[8], Some(4.0));
     assert_eq!(values[9], Some(8192.0));
     assert_eq!(values[12], Some(3.0));
     assert_eq!(values[13], None);
