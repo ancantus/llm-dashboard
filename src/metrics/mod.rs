@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::Serialize;
+use sysinfo::{Components, Disks, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -28,10 +29,81 @@ const FAILED_SCRAPE_RETRY: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_METRICS_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Metric names logged from the llama.cpp Prometheus endpoint, in log
-/// column order. The first seven are the ones the prototype collector
-/// recorded. Names are written with the `llamacpp:` prefix on the wire.
+/// Metric names in log column order: llama.cpp Prometheus metrics followed
+/// by host measurements. The llama.cpp names are prefixed on the wire.
 pub const SELECTED_METRICS: &[&str] = &[
+    "prompt_tokens_total",
+    "prompt_tokens_cached_total",
+    "prompt_seconds_total",
+    "tokens_predicted_total",
+    "tokens_predicted_seconds_total",
+    "prompt_tokens_seconds",
+    "predicted_tokens_seconds",
+    "requests_processing",
+    "requests_deferred",
+    "n_tokens_max",
+    "n_decode_total",
+    "n_busy_slots_per_decode",
+    "kv_preemptions_total",
+    "kv_preempted_tokens_total",
+    "system_cpu_usage_percent",
+    "system_memory_used_bytes",
+    "system_memory_total_bytes",
+    "system_disk_read_bytes",
+    "system_disk_written_bytes",
+    "system_swap_used_bytes",
+    "system_swap_total_bytes",
+    "system_memory_available_bytes",
+    "system_load_average_1m",
+    "system_load_average_5m",
+    "system_load_average_15m",
+    "system_cpu_logical_cores",
+    "system_cpu_max_core_usage_percent",
+    "system_cpu_max_frequency_mhz",
+    "system_cpu_min_frequency_mhz",
+    "system_cpu_max_temperature_celsius",
+    "system_disk_total_bytes",
+    "system_disk_available_bytes",
+    "system_disk_min_available_bytes",
+    "system_disk_read_latency_ms",
+    "system_disk_write_latency_ms",
+    "system_disk_io_queue_depth",
+    "system_disk_io_time_ms_total",
+    "system_swap_in_pages_total",
+    "system_swap_out_pages_total",
+    "system_major_page_faults_total",
+    "system_oom_kills_total",
+    "process_cgroup_oom_kills_total",
+    "system_memory_pressure_avg10_percent",
+    "system_io_pressure_avg10_percent",
+    "system_cpu_pressure_avg10_percent",
+    "system_network_received_bytes",
+    "system_network_transmitted_bytes",
+    "system_network_received_packets",
+    "system_network_transmitted_packets",
+    "system_network_receive_errors",
+    "system_network_transmit_errors",
+    "process_cpu_usage_percent",
+    "process_memory_rss_bytes",
+    "process_virtual_memory_bytes",
+    "process_disk_read_bytes",
+    "process_disk_written_bytes",
+    "process_uptime_seconds",
+    "process_thread_count",
+    "process_open_file_count",
+    "process_count",
+    "process_peak_rss_bytes",
+    "process_page_faults_total",
+    "process_major_page_faults_total",
+    "process_restart_count",
+    "process_last_exit_code",
+    "llama_metrics_scrape_success",
+    "llama_metrics_scrape_duration_ms",
+    "llama_metrics_scrape_successes_total",
+    "llama_metrics_scrape_failures_total",
+];
+
+const LEGACY_METRICS: &[&str] = &[
     "prompt_tokens_total",
     "prompt_tokens_cached_total",
     "prompt_seconds_total",
@@ -48,6 +120,29 @@ pub const SELECTED_METRICS: &[&str] = &[
     "kv_preempted_tokens_total",
 ];
 
+const PREVIOUS_METRICS: &[&str] = &[
+    "prompt_tokens_total",
+    "prompt_tokens_cached_total",
+    "prompt_seconds_total",
+    "tokens_predicted_total",
+    "tokens_predicted_seconds_total",
+    "prompt_tokens_seconds",
+    "predicted_tokens_seconds",
+    "requests_processing",
+    "requests_deferred",
+    "n_tokens_max",
+    "n_decode_total",
+    "n_busy_slots_per_decode",
+    "kv_preemptions_total",
+    "kv_preempted_tokens_total",
+    "system_cpu_usage_percent",
+    "system_memory_used_bytes",
+    "system_memory_total_bytes",
+    "system_disk_read_bytes",
+    "system_disk_written_bytes",
+    "system_swap_used_bytes",
+    "system_swap_total_bytes",
+];
 // Append-only binary day log format.
 //
 // Each UTC day has three files beside the executable:
@@ -61,7 +156,9 @@ pub const SELECTED_METRICS: &[&str] = &[
 // values take one or two bytes. A torn final record fails the length or
 // CRC check and the writer truncates it on the next open.
 
-const LOG_MAGIC: &[u8; 8] = b"LLMMET01";
+const LEGACY_LOG_MAGIC: &[u8; 8] = b"LLMMET01";
+const PREVIOUS_LOG_MAGIC: &[u8; 8] = b"LLMMET02";
+const LOG_MAGIC: &[u8; 8] = b"LLMMET03";
 const RECORD_RUN_START: u8 = 1;
 const RECORD_SAMPLE: u8 = 2;
 const CHECKPOINT_INTERVAL_SAMPLES: usize = 256;
@@ -105,10 +202,12 @@ pub fn now_unix_ms() -> i64 {
 /// Parses one Prometheus text body and returns the selected metric values
 /// in `SELECTED_METRICS` order. Absent or unparsable metrics are `None`.
 pub fn parse_metrics(body: &str) -> Vec<Option<f64>> {
-    SELECTED_METRICS
+    let mut values: Vec<_> = LEGACY_METRICS
         .iter()
         .map(|name| parse_metric(body, name))
-        .collect()
+        .collect();
+    values.resize(SELECTED_METRICS.len(), None);
+    values
 }
 
 fn parse_metric(body: &str, name: &str) -> Option<f64> {
@@ -272,6 +371,483 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+struct SystemSampler {
+    system: System,
+    disks: Disks,
+    components: Components,
+    networks: Networks,
+    previous_disk_counters: Option<DiskCounters>,
+    peak_process_rss: u64,
+}
+
+impl SystemSampler {
+    fn new() -> Self {
+        let mut system = System::new();
+        system.refresh_cpu_usage();
+        Self {
+            system,
+            disks: Disks::new_with_refreshed_list(),
+            components: Components::new_with_refreshed_list(),
+            networks: Networks::new_with_refreshed_list(),
+            previous_disk_counters: None,
+            peak_process_rss: 0,
+        }
+    }
+
+    fn reset_process_peak(&mut self) {
+        self.peak_process_rss = 0;
+    }
+
+    fn sample(&mut self, process_id: Option<u32>) -> Vec<Option<f64>> {
+        self.system.refresh_cpu_usage();
+        self.system.refresh_memory();
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_disk_usage(),
+        );
+        self.disks.refresh(true);
+        self.components.refresh(true);
+        self.networks.refresh(true);
+
+        let (disk_read_bytes, disk_written_bytes) =
+            self.disks.iter().fold((0u64, 0u64), |totals, disk| {
+                let usage = disk.usage();
+                (
+                    totals.0.saturating_add(usage.read_bytes),
+                    totals.1.saturating_add(usage.written_bytes),
+                )
+            });
+        let disk_total = self
+            .disks
+            .iter()
+            .fold(0u64, |total, disk| total.saturating_add(disk.total_space()));
+        let disk_available = self.disks.iter().fold(0u64, |total, disk| {
+            total.saturating_add(disk.available_space())
+        });
+        let min_disk_available = self.disks.iter().map(|disk| disk.available_space()).min();
+        let disk_io = self.disk_io_metrics();
+        let process = self.process_metrics(process_id);
+        let load = system_load_average();
+        let cpu_usage_max = self
+            .system
+            .cpus()
+            .iter()
+            .map(|cpu| cpu.cpu_usage())
+            .reduce(f32::max);
+        let cpu_frequencies = self
+            .system
+            .cpus()
+            .iter()
+            .map(|cpu| cpu.frequency())
+            .collect::<Vec<_>>();
+        let cpu_frequency_max = cpu_frequencies
+            .iter()
+            .copied()
+            .filter(|value| *value > 0)
+            .max();
+        let cpu_frequency_min = cpu_frequencies
+            .iter()
+            .copied()
+            .filter(|value| *value > 0)
+            .min();
+        let temperature_max = self
+            .components
+            .iter()
+            .filter(|component| {
+                let label = component.label().to_ascii_lowercase();
+                label.contains("cpu")
+                    || label.contains("core")
+                    || label.contains("package")
+                    || label.starts_with("tctl")
+                    || label.starts_with("tccd")
+            })
+            .filter_map(|component| component.temperature())
+            .reduce(f32::max);
+        let network_totals = self
+            .networks
+            .iter()
+            .fold([0u64; 4], |mut totals, (_, data)| {
+                totals[0] = totals[0].saturating_add(data.received());
+                totals[1] = totals[1].saturating_add(data.transmitted());
+                totals[2] = totals[2].saturating_add(data.errors_on_received());
+                totals[3] = totals[3].saturating_add(data.errors_on_transmitted());
+                totals
+            });
+        let network_packets = self
+            .networks
+            .iter()
+            .fold([0u64; 2], |mut totals, (_, data)| {
+                totals[0] = totals[0].saturating_add(data.packets_received());
+                totals[1] = totals[1].saturating_add(data.packets_transmitted());
+                totals
+            });
+        let host_counters = read_host_counters();
+
+        vec![
+            Some(f64::from(self.system.global_cpu_usage())),
+            Some(self.system.used_memory() as f64),
+            Some(self.system.total_memory() as f64),
+            Some(disk_read_bytes as f64),
+            Some(disk_written_bytes as f64),
+            Some(self.system.used_swap() as f64),
+            Some(self.system.total_swap() as f64),
+            Some(self.system.available_memory() as f64),
+            load[0],
+            load[1],
+            load[2],
+            Some(self.system.cpus().len() as f64),
+            cpu_usage_max.map(f64::from),
+            cpu_frequency_max.map(|value| value as f64),
+            cpu_frequency_min.map(|value| value as f64),
+            temperature_max.map(f64::from),
+            Some(disk_total as f64),
+            Some(disk_available as f64),
+            min_disk_available.map(|value| value as f64),
+            disk_io[0],
+            disk_io[1],
+            disk_io[2],
+            disk_io[3],
+            host_counters.swap_in_pages.map(|value| value as f64),
+            host_counters.swap_out_pages.map(|value| value as f64),
+            host_counters.major_page_faults.map(|value| value as f64),
+            host_counters.oom_kills.map(|value| value as f64),
+            process.cgroup_oom_kills,
+            host_counters.memory_pressure,
+            host_counters.io_pressure,
+            host_counters.cpu_pressure,
+            Some(network_totals[0] as f64),
+            Some(network_totals[1] as f64),
+            Some(network_packets[0] as f64),
+            Some(network_packets[1] as f64),
+            Some(network_totals[2] as f64),
+            Some(network_totals[3] as f64),
+            process.cpu_usage,
+            process.rss_bytes,
+            process.virtual_memory_bytes,
+            process.disk_read_bytes,
+            process.disk_written_bytes,
+            process.uptime_seconds,
+            process.thread_count,
+            process.open_file_count,
+            process.process_count,
+            process.peak_rss_bytes,
+            process.page_faults,
+            process.major_page_faults,
+        ]
+    }
+
+    fn disk_io_metrics(&mut self) -> [Option<f64>; 4] {
+        let Some(current) = read_linux_disk_counters() else {
+            return [None; 4];
+        };
+        let previous = self.previous_disk_counters.replace(current);
+        let latencies = previous.map(|previous| {
+            let read_ops = current.read_ops.saturating_sub(previous.read_ops);
+            let write_ops = current.write_ops.saturating_sub(previous.write_ops);
+            let read_ms = current.read_ms.saturating_sub(previous.read_ms);
+            let write_ms = current.write_ms.saturating_sub(previous.write_ms);
+            [(read_ops, read_ms), (write_ops, write_ms)].map(|(ops, milliseconds)| {
+                Some(if ops == 0 {
+                    0.0
+                } else {
+                    milliseconds as f64 / ops as f64
+                })
+            })
+        });
+        [
+            latencies.and_then(|values| values[0]),
+            latencies.and_then(|values| values[1]),
+            Some(current.in_progress as f64),
+            Some(current.io_ms as f64),
+        ]
+    }
+
+    fn process_metrics(&mut self, process_id: Option<u32>) -> ProcessMetrics {
+        let Some(root) = process_id.map(Pid::from_u32) else {
+            return ProcessMetrics::default();
+        };
+        let processes = self.system.processes();
+        if !processes.contains_key(&root) {
+            return ProcessMetrics::default();
+        }
+        let mut family = std::collections::HashSet::from([root]);
+        loop {
+            let new_children: Vec<_> = processes
+                .iter()
+                .filter(|(pid, process)| {
+                    !family.contains(pid)
+                        && process
+                            .parent()
+                            .is_some_and(|parent| family.contains(&parent))
+                })
+                .map(|(pid, _)| *pid)
+                .collect();
+            if new_children.is_empty() {
+                break;
+            }
+            family.extend(new_children);
+        }
+        let mut result = ProcessMetrics {
+            process_count: Some(family.len() as f64),
+            uptime_seconds: processes
+                .get(&root)
+                .map(|process| process.run_time() as f64),
+            ..ProcessMetrics::default()
+        };
+        let mut rss = 0u64;
+        let mut virtual_memory = 0u64;
+        let mut cpu_usage = 0.0f64;
+        let mut disk_read_bytes = 0u64;
+        let mut disk_written_bytes = 0u64;
+        let mut root_found = false;
+        for pid in &family {
+            let Some(process) = processes.get(pid) else {
+                continue;
+            };
+            root_found |= *pid == root;
+            rss = rss.saturating_add(process.memory());
+            virtual_memory = virtual_memory.saturating_add(process.virtual_memory());
+            cpu_usage += f64::from(process.cpu_usage());
+            let usage = process.disk_usage();
+            disk_read_bytes = disk_read_bytes.saturating_add(usage.read_bytes);
+            disk_written_bytes = disk_written_bytes.saturating_add(usage.written_bytes);
+        }
+        if root_found {
+            self.peak_process_rss = self.peak_process_rss.max(rss);
+            result.cpu_usage = Some(cpu_usage);
+            result.rss_bytes = Some(rss as f64);
+            result.virtual_memory_bytes = Some(virtual_memory as f64);
+            result.disk_read_bytes = Some(disk_read_bytes as f64);
+            result.disk_written_bytes = Some(disk_written_bytes as f64);
+            result.peak_rss_bytes = Some(self.peak_process_rss as f64);
+            let counters = read_linux_process_counters(&family);
+            result.thread_count = counters.thread_count;
+            result.open_file_count = counters.open_file_count;
+            result.page_faults = counters.page_faults;
+            result.major_page_faults = counters.major_page_faults;
+            result.cgroup_oom_kills = counters.cgroup_oom_kills;
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct ProcessMetrics {
+    cpu_usage: Option<f64>,
+    rss_bytes: Option<f64>,
+    virtual_memory_bytes: Option<f64>,
+    disk_read_bytes: Option<f64>,
+    disk_written_bytes: Option<f64>,
+    uptime_seconds: Option<f64>,
+    thread_count: Option<f64>,
+    open_file_count: Option<f64>,
+    process_count: Option<f64>,
+    peak_rss_bytes: Option<f64>,
+    page_faults: Option<f64>,
+    major_page_faults: Option<f64>,
+    cgroup_oom_kills: Option<f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiskCounters {
+    read_ops: u64,
+    read_ms: u64,
+    write_ops: u64,
+    write_ms: u64,
+    in_progress: u64,
+    io_ms: u64,
+}
+
+#[derive(Default)]
+struct HostCounters {
+    swap_in_pages: Option<u64>,
+    swap_out_pages: Option<u64>,
+    major_page_faults: Option<u64>,
+    oom_kills: Option<u64>,
+    memory_pressure: Option<f64>,
+    io_pressure: Option<f64>,
+    cpu_pressure: Option<f64>,
+}
+
+fn system_load_average() -> [Option<f64>; 3] {
+    #[cfg(target_os = "windows")]
+    {
+        [None; 3]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let load = System::load_average();
+        [Some(load.one), Some(load.five), Some(load.fifteen)]
+    }
+}
+
+fn read_host_counters() -> HostCounters {
+    #[cfg(target_os = "linux")]
+    {
+        let vmstat = std::fs::read_to_string("/proc/vmstat").ok();
+        HostCounters {
+            swap_in_pages: proc_counter(vmstat.as_deref(), "pswpin"),
+            swap_out_pages: proc_counter(vmstat.as_deref(), "pswpout"),
+            major_page_faults: proc_counter(vmstat.as_deref(), "pgmajfault"),
+            oom_kills: proc_counter(vmstat.as_deref(), "oom_kill"),
+            memory_pressure: read_pressure_avg10("/proc/pressure/memory"),
+            io_pressure: read_pressure_avg10("/proc/pressure/io"),
+            cpu_pressure: read_pressure_avg10("/proc/pressure/cpu"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        HostCounters::default()
+    }
+}
+
+fn proc_counter(contents: Option<&str>, key: &str) -> Option<u64> {
+    contents?.lines().find_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        (name == key).then(|| value.parse().ok()).flatten()
+    })
+}
+
+fn read_pressure_avg10(path: &str) -> Option<f64> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let line = contents.lines().find(|line| line.starts_with("some "))?;
+    line.split_whitespace().find_map(|field| {
+        let (key, value) = field.split_once('=')?;
+        (key == "avg10")
+            .then(|| value.parse::<f64>().ok())
+            .flatten()
+    })
+}
+
+fn read_linux_disk_counters() -> Option<DiskCounters> {
+    #[cfg(target_os = "linux")]
+    {
+        let contents = std::fs::read_to_string("/proc/diskstats").ok()?;
+        let mut totals = DiskCounters::default();
+        let mut found = false;
+        for line in contents.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() < 14 {
+                continue;
+            }
+            let name = fields[2];
+            if name.starts_with("loop")
+                || name.starts_with("ram")
+                || !Path::new("/sys/block").join(name).exists()
+            {
+                continue;
+            }
+            let values: Option<Vec<u64>> = fields[3..14]
+                .iter()
+                .map(|value| value.parse().ok())
+                .collect();
+            let Some(values) = values else {
+                continue;
+            };
+            found = true;
+            totals.read_ops = totals.read_ops.saturating_add(values[0]);
+            totals.read_ms = totals.read_ms.saturating_add(values[3]);
+            totals.write_ops = totals.write_ops.saturating_add(values[4]);
+            totals.write_ms = totals.write_ms.saturating_add(values[7]);
+            totals.in_progress = totals.in_progress.saturating_add(values[8]);
+            totals.io_ms = totals.io_ms.saturating_add(values[9]);
+        }
+        found.then_some(totals)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[derive(Default)]
+struct LinuxProcessCounters {
+    thread_count: Option<f64>,
+    open_file_count: Option<f64>,
+    page_faults: Option<f64>,
+    major_page_faults: Option<f64>,
+    cgroup_oom_kills: Option<f64>,
+}
+
+fn read_linux_process_counters(pids: &std::collections::HashSet<Pid>) -> LinuxProcessCounters {
+    #[cfg(target_os = "linux")]
+    {
+        let mut counters = LinuxProcessCounters::default();
+        let mut thread_total = 0u64;
+        let mut thread_processes = 0;
+        let mut file_total = 0u64;
+        let mut file_processes = 0;
+        let mut page_fault_total = 0u64;
+        let mut major_fault_total = 0u64;
+        let mut stat_processes = 0;
+        let mut cgroups = std::collections::HashSet::new();
+        let mut cgroup_oom_total = 0u64;
+        let mut cgroup_event_files = 0;
+        for pid in pids {
+            let proc_dir = Path::new("/proc").join(pid.as_u32().to_string());
+            if let Ok(status) = std::fs::read_to_string(proc_dir.join("status"))
+                && let Some(threads) = proc_status_counter(&status, "Threads")
+            {
+                thread_total = thread_total.saturating_add(threads);
+                thread_processes += 1;
+            }
+            if let Ok(entries) = std::fs::read_dir(proc_dir.join("fd")) {
+                file_total = file_total.saturating_add(entries.count() as u64);
+                file_processes += 1;
+            }
+            if let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat"))
+                && let Some((minor, major)) = process_faults(&stat)
+            {
+                page_fault_total = page_fault_total.saturating_add(minor + major);
+                major_fault_total = major_fault_total.saturating_add(major);
+                stat_processes += 1;
+            }
+            if let Ok(cgroup_file) = std::fs::read_to_string(proc_dir.join("cgroup"))
+                && let Some(path) = cgroup_file
+                    .lines()
+                    .find_map(|line| line.strip_prefix("0::"))
+                    .map(|path| Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+                && cgroups.insert(path.clone())
+                && let Ok(events) = std::fs::read_to_string(path.join("memory.events.local"))
+                && let Some(oom_kills) = proc_counter(Some(&events), "oom_kill")
+            {
+                cgroup_oom_total = cgroup_oom_total.saturating_add(oom_kills);
+                cgroup_event_files += 1;
+            }
+        }
+        counters.thread_count = (thread_processes > 0).then_some(thread_total as f64);
+        counters.open_file_count = (file_processes > 0).then_some(file_total as f64);
+        counters.page_faults = (stat_processes > 0).then_some(page_fault_total as f64);
+        counters.major_page_faults = (stat_processes > 0).then_some(major_fault_total as f64);
+        counters.cgroup_oom_kills = (cgroup_event_files > 0).then_some(cgroup_oom_total as f64);
+        counters
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pids;
+        LinuxProcessCounters::default()
+    }
+}
+
+fn proc_status_counter(contents: &str, key: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name == key).then(|| value.trim().parse().ok()).flatten()
+    })
+}
+
+fn process_faults(stat: &str) -> Option<(u64, u64)> {
+    let fields = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    Some((fields.get(7)?.parse().ok()?, fields.get(9)?.parse().ok()?))
+}
+
 /// Spawns the background collector. While a run is starting or running it
 /// scrapes the llama.cpp `/metrics` endpoint and appends one sample per
 /// scrape to the daily binary log in `log_dir`.
@@ -289,6 +865,9 @@ pub fn spawn_collector(
         let mut preset_names: HashMap<String, String> = HashMap::new();
         let mut next_attempt = Instant::now();
         let mut active_run: Option<String> = None;
+        let mut system_sampler = SystemSampler::new();
+        let mut scrape_successes = 0u64;
+        let mut scrape_failures = 0u64;
 
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -306,6 +885,9 @@ pub fn spawn_collector(
             if active_run.as_deref() != Some(run_id.as_str()) {
                 active_run = Some(run_id.clone());
                 next_attempt = Instant::now();
+                system_sampler.reset_process_peak();
+                scrape_successes = 0;
+                scrape_failures = 0;
             }
             if Instant::now() < next_attempt {
                 continue;
@@ -327,13 +909,24 @@ pub fn spawn_collector(
             // The llama.cpp router proxies /metrics to the model named
             // by the query parameter. This keeps scraping on the stable
             // service address instead of the model's dynamic child port.
+            let scrape_started = Instant::now();
             match fetch_metrics(&llama_host, llama_port, &preset_name).await {
                 Ok(body) => {
+                    scrape_successes = scrape_successes.saturating_add(1);
+                    let values = sample_values(
+                        Some(&body),
+                        system_sampler.sample(status.process_id),
+                        &status,
+                        true,
+                        scrape_started.elapsed(),
+                        scrape_successes,
+                        scrape_failures,
+                    );
                     let sample = BinarySample {
                         timestamp_ms: now_unix_ms(),
                         run_id: run_id.clone(),
                         preset_name,
-                        values: parse_metrics(&body),
+                        values,
                     };
                     if let Err(error) = writer.append(&sample).await {
                         eprintln!("failed to write metrics sample: {error}");
@@ -341,14 +934,59 @@ pub fn spawn_collector(
                     next_attempt = Instant::now() + interval;
                 }
                 Err(reason) => {
+                    scrape_failures = scrape_failures.saturating_add(1);
                     eprintln!(
                         "metrics scrape of {llama_host}:{llama_port} for model {preset_name:?} failed ({reason}); will retry"
                     );
+                    let values = sample_values(
+                        None,
+                        system_sampler.sample(status.process_id),
+                        &status,
+                        false,
+                        scrape_started.elapsed(),
+                        scrape_successes,
+                        scrape_failures,
+                    );
+                    let sample = BinarySample {
+                        timestamp_ms: now_unix_ms(),
+                        run_id: run_id.clone(),
+                        preset_name,
+                        values,
+                    };
+                    if let Err(error) = writer.append(&sample).await {
+                        eprintln!("failed to write metrics sample: {error}");
+                    }
                     next_attempt = Instant::now() + FAILED_SCRAPE_RETRY.min(interval);
                 }
             }
         }
     });
+}
+
+fn sample_values(
+    metrics_body: Option<&str>,
+    mut system_values: Vec<Option<f64>>,
+    status: &crate::runtime::RuntimeStatus,
+    scrape_success: bool,
+    scrape_duration: Duration,
+    scrape_successes: u64,
+    scrape_failures: u64,
+) -> Vec<Option<f64>> {
+    let mut values = metrics_body
+        .map(parse_metrics)
+        .unwrap_or_else(|| vec![None; SELECTED_METRICS.len()]);
+    values.truncate(LEGACY_METRICS.len());
+    values.append(&mut system_values);
+    values.extend([
+        Some(f64::from(status.restart_count)),
+        status.last_exit_code.map(f64::from),
+        Some(f64::from(scrape_success)),
+        Some(scrape_duration.as_secs_f64() * 1000.0),
+        Some(scrape_successes as f64),
+        Some(scrape_failures as f64),
+    ]);
+    debug_assert_eq!(values.len(), SELECTED_METRICS.len());
+    values
 }
 
 // Binary log primitives.
@@ -492,23 +1130,31 @@ fn encode_header() -> Vec<u8> {
     out
 }
 
-/// Returns the header length in bytes when the header is valid and
-/// names exactly the selected metrics.
-fn parse_header(bytes: &[u8]) -> Option<usize> {
+/// Returns the header length and metric count for current or legacy logs.
+fn parse_header(bytes: &[u8]) -> Option<(usize, usize)> {
     let mut reader = SliceReader::new(bytes);
-    if reader.take(LOG_MAGIC.len())? != LOG_MAGIC.as_slice() {
+    let magic = reader.take(LOG_MAGIC.len())?;
+    let is_current = magic == LOG_MAGIC.as_slice();
+    let metric_count = reader.u32_le()? as usize;
+    let expected_metrics = if is_current {
+        SELECTED_METRICS
+    } else if magic == PREVIOUS_LOG_MAGIC.as_slice() {
+        PREVIOUS_METRICS
+    } else if magic == LEGACY_LOG_MAGIC.as_slice() {
+        LEGACY_METRICS
+    } else {
+        return None;
+    };
+    if metric_count != expected_metrics.len() {
         return None;
     }
-    if reader.u32_le()? as usize != SELECTED_METRICS.len() {
-        return None;
-    }
-    for expected in SELECTED_METRICS {
+    for expected in expected_metrics {
         let len = usize::from(reader.u16_le()?);
         if reader.take(len)? != expected.as_bytes() {
             return None;
         }
     }
-    Some(reader.pos)
+    Some((reader.pos, metric_count))
 }
 
 fn frame_record(payload: &[u8]) -> Vec<u8> {
@@ -532,12 +1178,12 @@ struct IdxEntry {
 }
 
 impl IdxEntry {
-    fn initial(offset: u64) -> Self {
+    fn initial(offset: u64, metric_count: usize) -> Self {
         Self {
             timestamp_ms: 0,
             offset,
             sample_count: 0,
-            prev_values: vec![0.0; SELECTED_METRICS.len()],
+            prev_values: vec![0.0; metric_count],
         }
     }
 
@@ -552,18 +1198,17 @@ impl IdxEntry {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Vec<Self> {
+    fn decode(bytes: &[u8], metric_count: usize) -> Vec<Self> {
+        let entry_size = 24 + metric_count * 8;
         bytes
-            .as_chunks::<IDX_ENTRY_SIZE>()
-            .0
-            .iter()
+            .chunks_exact(entry_size)
             .filter_map(|chunk| {
                 let mut reader = SliceReader::new(chunk);
                 let timestamp_ms = i64::from_le_bytes(reader.take(8)?.try_into().ok()?);
                 let offset = u64::from_le_bytes(reader.take(8)?.try_into().ok()?);
                 let sample_count = u64::from_le_bytes(reader.take(8)?.try_into().ok()?);
-                let mut prev_values = Vec::with_capacity(SELECTED_METRICS.len());
-                for _ in 0..SELECTED_METRICS.len() {
+                let mut prev_values = Vec::with_capacity(metric_count);
+                for _ in 0..metric_count {
                     prev_values.push(f64::from_le_bytes(reader.take(8)?.try_into().ok()?));
                 }
                 Some(Self {
@@ -625,10 +1270,10 @@ struct DecodeState {
 }
 
 impl DecodeState {
-    fn new() -> Self {
+    fn new(metric_count: usize) -> Self {
         Self {
             slots: HashMap::new(),
-            prev_values: vec![0.0; SELECTED_METRICS.len()],
+            prev_values: vec![0.0; metric_count],
             prev_ts: 0,
             sample_count: 0,
             since_checkpoint: 0,
@@ -650,6 +1295,7 @@ fn decode_records(
     bytes: &[u8],
     base_offset: u64,
     state: &mut DecodeState,
+    metric_count: usize,
     collect_samples: bool,
 ) -> DecodeOutcome {
     let mut samples = Vec::new();
@@ -697,7 +1343,7 @@ fn decode_records(
                     .map_or_else(|_| String::new(), |uuid| uuid.to_string());
                 let name = String::from_utf8_lossy(name_bytes).into_owned();
                 state.slots.insert(slot, (run_id, name));
-                state.prev_values = vec![0.0; SELECTED_METRICS.len()];
+                state.prev_values = vec![0.0; metric_count];
                 state.since_checkpoint = 0;
                 checkpoints.push(IdxEntry {
                     timestamp_ms: state.prev_ts,
@@ -714,14 +1360,15 @@ fn decode_records(
                 let Ok(slot) = u32::try_from(slot) else {
                     break;
                 };
-                let Some(validity) = reader.u16_le() else {
+                let mask_len = metric_count.div_ceil(8);
+                let Some(validity_bytes) = reader.take(mask_len) else {
                     break;
                 };
                 let mut next_prev = state.prev_values.clone();
-                let mut values = Vec::with_capacity(SELECTED_METRICS.len());
+                let mut values = Vec::with_capacity(metric_count);
                 let mut ok = true;
                 for (index, slot_value) in next_prev.iter_mut().enumerate() {
-                    if validity & (1u16 << index) != 0 {
+                    if validity_bytes[index / 8] & (1 << (index % 8)) != 0 {
                         match reader.xor_value(*slot_value) {
                             Some(value) => {
                                 *slot_value = value;
@@ -830,13 +1477,13 @@ impl DailyBinaryWriter {
         let mut payload = vec![RECORD_SAMPLE];
         encode_zigzag(&mut payload, sample.timestamp_ms - self.prev_ts);
         encode_varint(&mut payload, u64::from(slot));
-        let mut validity = 0u16;
+        let mut validity = vec![0u8; sample.values.len().div_ceil(8)];
         for (index, value) in sample.values.iter().enumerate() {
             if value.is_some() {
-                validity |= 1u16 << index;
+                validity[index / 8] |= 1 << (index % 8);
             }
         }
-        payload.extend_from_slice(&validity.to_le_bytes());
+        payload.extend_from_slice(&validity);
         for (index, value) in sample.values.iter().enumerate() {
             if let Some(value) = value {
                 encode_xor_value(&mut payload, self.prev_values[index], *value);
@@ -914,27 +1561,43 @@ impl DailyBinaryWriter {
         let idx_path = self.dir.join(metrics_idx_filename(today));
         let runs_path = self.dir.join(metrics_runs_filename(today));
 
-        let existing = tokio::fs::read(&log_path).await.unwrap_or_default();
-        let (state, checkpoints, end_offset) = if existing.is_empty() {
-            let header = encode_header();
-            tokio::fs::write(&log_path, &header).await?;
-            (
-                DecodeState::new(),
-                vec![IdxEntry::initial(header.len() as u64)],
-                header.len() as u64,
-            )
-        } else {
-            let Some(header_len) = parse_header(&existing) else {
+        let mut existing = tokio::fs::read(&log_path).await.unwrap_or_default();
+        if !existing.is_empty() {
+            let Some((_, metric_count)) = parse_header(&existing) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid metrics log header in {}", log_path.display()),
                 ));
             };
-            let mut scan_state = DecodeState::new();
+            if metric_count != SELECTED_METRICS.len() {
+                existing = migrate_old_log(&existing)?;
+                tokio::fs::write(&log_path, &existing).await?;
+            }
+        }
+        let (state, checkpoints, end_offset) = if existing.is_empty() {
+            let header = encode_header();
+            tokio::fs::write(&log_path, &header).await?;
+            (
+                DecodeState::new(SELECTED_METRICS.len()),
+                vec![IdxEntry::initial(
+                    header.len() as u64,
+                    SELECTED_METRICS.len(),
+                )],
+                header.len() as u64,
+            )
+        } else {
+            let Some((header_len, metric_count)) = parse_header(&existing) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid metrics log header in {}", log_path.display()),
+                ));
+            };
+            let mut scan_state = DecodeState::new(metric_count);
             let outcome = decode_records(
                 &existing[header_len..],
                 header_len as u64,
                 &mut scan_state,
+                metric_count,
                 false,
             );
             let valid_abs = header_len + outcome.valid_len;
@@ -945,7 +1608,7 @@ impl DailyBinaryWriter {
                     .await?;
                 file.set_len(valid_abs as u64).await?;
             }
-            let mut entries = vec![IdxEntry::initial(header_len as u64)];
+            let mut entries = vec![IdxEntry::initial(header_len as u64, metric_count)];
             for entry in outcome.checkpoints {
                 if entries.last().is_none_or(|last| {
                     last.offset != entry.offset || last.sample_count != entry.sample_count
@@ -1013,6 +1676,61 @@ impl DailyBinaryWriter {
         );
         Ok(())
     }
+}
+
+fn migrate_old_log(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let Some((header_len, metric_count)) = parse_header(bytes) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid legacy metrics log header",
+        ));
+    };
+    let mut state = DecodeState::new(metric_count);
+    let outcome = decode_records(
+        &bytes[header_len..],
+        header_len as u64,
+        &mut state,
+        metric_count,
+        true,
+    );
+    let mut migrated = encode_header();
+    let mut started_slots = std::collections::HashSet::new();
+    let mut previous_timestamp = 0;
+    let mut previous_values = vec![0.0; SELECTED_METRICS.len()];
+    for raw in outcome.samples {
+        if started_slots.insert(raw.slot) {
+            if let Some((run_id, preset_name)) = state.slots.get(&raw.slot) {
+                let mut payload = vec![RECORD_RUN_START];
+                encode_varint(&mut payload, u64::from(raw.slot));
+                payload.extend_from_slice(&run_uuid_bytes(run_id));
+                payload.extend_from_slice(&(preset_name.len() as u16).to_le_bytes());
+                payload.extend_from_slice(preset_name.as_bytes());
+                migrated.extend_from_slice(&frame_record(&payload));
+            }
+            previous_values.fill(0.0);
+        }
+        let mut payload = vec![RECORD_SAMPLE];
+        encode_zigzag(&mut payload, raw.timestamp_ms - previous_timestamp);
+        encode_varint(&mut payload, u64::from(raw.slot));
+        let mut values = raw.values;
+        values.resize(SELECTED_METRICS.len(), None);
+        let mut validity = vec![0u8; values.len().div_ceil(8)];
+        for (index, value) in values.iter().enumerate() {
+            if value.is_some() {
+                validity[index / 8] |= 1 << (index % 8);
+            }
+        }
+        payload.extend_from_slice(&validity);
+        for (index, value) in values.iter().enumerate() {
+            if let Some(value) = value {
+                encode_xor_value(&mut payload, previous_values[index], *value);
+                previous_values[index] = *value;
+            }
+        }
+        migrated.extend_from_slice(&frame_record(&payload));
+        previous_timestamp = raw.timestamp_ms;
+    }
+    Ok(migrated)
 }
 
 fn metrics_filename(date: &str) -> String {
@@ -1112,6 +1830,7 @@ struct LogFileInfo {
     file_len: u64,
     runs_dict: HashMap<u32, (String, String)>,
     checkpoints: Vec<IdxEntry>,
+    metric_count: usize,
 }
 
 /// Opens one day log for reading. Returns None when the file is missing,
@@ -1124,7 +1843,8 @@ fn open_log_file(path: &Path) -> Option<LogFileInfo> {
         .ok()?;
     let prefix_len = file_len.min(8192);
     let prefix = read_range(path, 0, Some(prefix_len))?;
-    let header_len = parse_header(&prefix)? as u64;
+    let (header_len, metric_count) = parse_header(&prefix)?;
+    let header_len = header_len as u64;
     if file_len <= header_len {
         return None;
     }
@@ -1137,17 +1857,18 @@ fn open_log_file(path: &Path) -> Option<LogFileInfo> {
         .map(|bytes| parse_run_entries(&bytes))
         .unwrap_or_default();
     let mut checkpoints = std::fs::read(path.with_file_name(metrics_idx_filename(date)))
-        .map(|bytes| IdxEntry::decode(&bytes))
+        .map(|bytes| IdxEntry::decode(&bytes, metric_count))
         .unwrap_or_default();
     checkpoints.retain(|entry| entry.offset >= header_len && entry.offset < file_len);
     checkpoints.sort_by_key(|entry| entry.offset);
     if checkpoints.is_empty() || checkpoints[0].offset != header_len {
-        checkpoints.insert(0, IdxEntry::initial(header_len));
+        checkpoints.insert(0, IdxEntry::initial(header_len, metric_count));
     }
     Some(LogFileInfo {
         file_len,
         runs_dict,
         checkpoints,
+        metric_count,
     })
 }
 
@@ -1167,11 +1888,13 @@ fn raw_to_sample(raw: RawSample, state: &DecodeState) -> MetricSample {
         .get(&raw.slot)
         .cloned()
         .unwrap_or_else(|| (format!("slot-{}", raw.slot), String::new()));
+    let mut values = raw.values;
+    values.resize(SELECTED_METRICS.len(), None);
     MetricSample {
         timestamp: format_timestamp_ms(raw.timestamp_ms),
         run_id,
         preset_name,
-        values: raw.values,
+        values,
     }
 }
 
@@ -1201,7 +1924,7 @@ fn read_file_latest(path: &Path, needed: usize, run_id: Option<&str>) -> Vec<Met
             continue;
         };
         let mut state = segment_state(&info, entry);
-        let outcome = decode_records(&bytes, entry.offset, &mut state, true);
+        let outcome = decode_records(&bytes, entry.offset, &mut state, info.metric_count, true);
         let mut segment_samples = Vec::new();
         for raw in outcome.samples {
             let sample = raw_to_sample(raw, &state);
@@ -1302,7 +2025,7 @@ fn read_file_range(
         let Some(bytes) = read_range(path, entry.offset, Some(segment_end)) else {
             continue;
         };
-        let outcome = decode_records(&bytes, entry.offset, &mut state, true);
+        let outcome = decode_records(&bytes, entry.offset, &mut state, info.metric_count, true);
         for raw in outcome.samples {
             if from_ms.is_some_and(|from| raw.timestamp_ms < from)
                 || to_ms.is_some_and(|to| raw.timestamp_ms > to)

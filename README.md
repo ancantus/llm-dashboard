@@ -29,7 +29,7 @@ The app serves a starter Leptos dashboard at `/`. Its controls are placeholders.
 
 The database is created beside the executable as `llm-dashboard.sqlite3`. SQL migrations are embedded in the executable and applied at startup.
 
-While a preset runs, the dashboard passes `--metrics` to `llama serve` if the preset does not already set it, scrapes `/metrics` at the configured interval, and appends samples to a daily binary log in the `logs` directory beside the executable. In router mode the model instance server binds a dynamic localhost port, so the collector learns that port from the serve log line `listening on http://localhost:<port>` and scrapes it. The service port only proxies inference requests and does not serve model metrics. While a run is starting and no instance port is known yet, the collector waits quietly instead of logging failed scrapes. Each day has a `metrics-<date>.mlog` data file, a `metrics-<date>.idx` checkpoint index used to seek by time instead of scanning the whole file, and a `metrics-<date>.runs` run dictionary. Values are stored as deltas against the previous sample of the same run. Day files older than seven days are deleted. Model stdout and stderr lines are appended to `model-<date>.log` in the same directory, tagged `[stdout]` or `[stderr]`. They are echoed to the dashboard terminal only with `--verbose`. Timestamps in the logs are UTC.
+While a preset runs, the dashboard passes `--metrics` to `llama serve` if the preset does not already set it, scrapes `/metrics` at the configured interval, and appends samples to a daily binary log in the `logs` directory beside the executable. Samples include host CPU, memory, swap, disk capacity/activity/latency, network traffic/errors, pressure and thermal readings where supported; they also include the `llama serve` process tree's CPU, RSS/peak RSS, virtual memory, I/O, uptime, threads, open files, page faults, restarts, and scrape health. Linux `/proc` and cgroup metrics are unavailable on other operating systems and are recorded as empty fields. In router mode the model instance server binds a dynamic localhost port, so the collector learns that port from the serve log line `listening on http://localhost:<port>` and scrapes it. The service port only proxies inference requests and does not serve model metrics. While a run is starting and no instance port is known yet, the collector waits quietly instead of logging failed scrapes. Each day has a `metrics-<date>.mlog` data file, a `metrics-<date>.idx` checkpoint index used to seek by time instead of scanning the whole file, and a `metrics-<date>.runs` run dictionary. Values are stored as deltas against the previous sample of the same run. Day files older than seven days are deleted. Model stdout and stderr lines are appended to `model-<date>.log` in the same directory, tagged `[stdout]` or `[stderr]`. They are echoed to the dashboard terminal only with `--verbose`. Timestamps in the logs are UTC.
 
 ## Continuous integration
 
@@ -40,9 +40,9 @@ GitHub Actions runs formatting, tests, Clippy, and release builds on Linux and W
 - `src/api` contains the Leptos page and HTTP routes.
 - `src/config.rs` reads server configuration.
 - `src/runtime` defines process status types.
-- `src/metrics` contains the fixed metric catalog, the `/metrics` scrape loop, the daily binary log writer and reader, and the seven day retention.
+- `src/metrics` contains the llama.cpp and host metric catalogs, the scrape loop, the daily binary log writer and reader, and the seven day retention.
 - `src/telemetry` defines host measurement types with explicit availability.
 - `src/storage` opens SQLite and applies migrations.
 - `migrations` contains versioned SQLite migrations.
 
-Host telemetry providers are not implemented yet. Metric history has no charts yet. The dashboard shows recent samples as a table while data collection runs.
+Host metrics are collected alongside llama.cpp metrics. Metric history has no charts yet; the dashboard shows recent samples as a table while data collection runs.

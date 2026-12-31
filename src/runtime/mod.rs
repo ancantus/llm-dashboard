@@ -11,6 +11,9 @@ use tokio::sync::mpsc;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessState {
@@ -27,6 +30,8 @@ pub struct RuntimeStatus {
     pub active_run_id: Option<String>,
     pub active_preset_id: Option<String>,
     pub process_id: Option<u32>,
+    pub restart_count: u32,
+    pub last_exit_code: Option<i32>,
     pub message: Option<String>,
 }
 
@@ -37,6 +42,8 @@ impl RuntimeStatus {
             active_run_id: None,
             active_preset_id: None,
             process_id: None,
+            restart_count: 0,
+            last_exit_code: None,
             message: None,
         }
     }
@@ -47,6 +54,8 @@ impl RuntimeStatus {
             active_run_id: Some(run_id),
             active_preset_id: Some(preset_id),
             process_id: None,
+            restart_count: 0,
+            last_exit_code: None,
             message: None,
         }
     }
@@ -57,6 +66,8 @@ impl RuntimeStatus {
             active_run_id: Some(run_id),
             active_preset_id: Some(preset_id),
             process_id: Some(process_id),
+            restart_count: 0,
+            last_exit_code: None,
             message: None,
         }
     }
@@ -67,6 +78,8 @@ impl RuntimeStatus {
             active_run_id: None,
             active_preset_id: None,
             process_id: None,
+            restart_count: 0,
+            last_exit_code: None,
             message: None,
         }
     }
@@ -77,8 +90,16 @@ impl RuntimeStatus {
             active_run_id: None,
             active_preset_id: None,
             process_id: None,
+            restart_count: 0,
+            last_exit_code: None,
             message: Some(message),
         }
+    }
+
+    fn with_process_history(mut self, restart_count: u32, last_exit_code: Option<i32>) -> Self {
+        self.restart_count = restart_count;
+        self.last_exit_code = last_exit_code;
+        self
     }
 }
 
@@ -224,6 +245,7 @@ impl RuntimeManager {
         let mut process: Option<tokio::process::Child> = None;
         let mut active: Option<PersistedConfig> = None;
         let mut restart_attempts: u32 = 0;
+        let mut last_exit_code: Option<i32> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.tick().await; // consume the immediate first tick
 
@@ -232,7 +254,7 @@ impl RuntimeManager {
             && let Some(restored) = Self::restore_state(db_url, status.clone()).await
         {
             active = Some(restored.clone());
-            if let Err(e) = begin_start(&mut process, &mut pumps, &ctx, &restored).await {
+            if let Err(e) = begin_start(&mut process, &mut pumps, &ctx, &restored, 0, None).await {
                 eprintln!("Failed to restore previous run: {e}");
                 set_status(&status, RuntimeStatus::failed(e)).await;
             }
@@ -248,12 +270,20 @@ impl RuntimeManager {
                             config,
                         }) => {
                             restart_attempts = 0;
+                            last_exit_code = None;
                             let persisted = PersistedConfig {
                                 preset_id: preset_id.clone(),
                                 run_id: run_id.clone(),
                                 config: (*config).clone(),
                             };
-                            match begin_start(&mut process, &mut pumps, &ctx, &persisted)
+                            match begin_start(
+                                &mut process,
+                                &mut pumps,
+                                &ctx,
+                                &persisted,
+                                restart_attempts,
+                                last_exit_code,
+                            )
                             .await
                             {
                                 Ok(()) => {
@@ -305,6 +335,7 @@ impl RuntimeManager {
                     if exited_code.is_some()
                         && matches!(state, ProcessState::Starting | ProcessState::Running)
                     {
+                        last_exit_code = exited_code.flatten();
                         process = None;
                         if restart_attempts < 3 {
                             restart_attempts += 1;
@@ -313,10 +344,24 @@ impl RuntimeManager {
                                     "llama serve exited (code {exited_code:?}); restarting (attempt {restart_attempts}/3)..."
                                 );
                                 if let Err(e) =
-                                    begin_start(&mut process, &mut pumps, &ctx, &persisted)
+                                    begin_start(
+                                        &mut process,
+                                        &mut pumps,
+                                        &ctx,
+                                        &persisted,
+                                        restart_attempts,
+                                        last_exit_code,
+                                    )
                                 .await
                                 {
-                                    set_status(&status, RuntimeStatus::failed(e)).await;
+                                    set_status(
+                                        &status,
+                                        RuntimeStatus::failed(e).with_process_history(
+                                            restart_attempts,
+                                            last_exit_code,
+                                        ),
+                                    )
+                                    .await;
                                 }
                             }
                         } else {
@@ -327,7 +372,8 @@ impl RuntimeManager {
                                 &status,
                                 RuntimeStatus::failed(format!(
                                     "llama serve exited with code {exited_code:?}"
-                                )),
+                                ))
+                                .with_process_history(restart_attempts, last_exit_code),
                             )
                             .await;
                             active = None;
@@ -349,7 +395,8 @@ impl RuntimeManager {
                                 persisted.run_id.clone(),
                                 persisted.preset_id.clone(),
                                 pid,
-                            ),
+                            )
+                            .with_process_history(restart_attempts, last_exit_code),
                         )
                         .await;
                     }
@@ -469,10 +516,13 @@ async fn begin_start(
     pumps: &mut Vec<JoinHandle<()>>,
     ctx: &WorkerContext,
     persisted: &PersistedConfig,
+    restart_count: u32,
+    last_exit_code: Option<i32>,
 ) -> Result<(), String> {
     set_status(
         &ctx.status,
-        RuntimeStatus::starting(persisted.run_id.clone(), persisted.preset_id.clone()),
+        RuntimeStatus::starting(persisted.run_id.clone(), persisted.preset_id.clone())
+            .with_process_history(restart_count, last_exit_code),
     )
     .await;
     if let Some(mut old) = process.take() {

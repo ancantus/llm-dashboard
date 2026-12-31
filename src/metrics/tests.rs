@@ -47,6 +47,180 @@ fn parses_selected_metrics_in_order() {
     assert_eq!(values[9], Some(8192.0));
     assert_eq!(values[12], Some(3.0));
     assert_eq!(values[13], None);
+    assert!(values[14..].iter().all(Option::is_none));
+}
+
+#[test]
+fn system_sampler_produces_all_host_measurements() {
+    let values = SystemSampler::new().sample(Some(std::process::id()));
+    assert_eq!(
+        values.len(),
+        SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6
+    );
+    assert!(values.iter().flatten().all(|value| value.is_finite()));
+    let process_count = SELECTED_METRICS
+        .iter()
+        .position(|name| *name == "process_count")
+        .expect("process count metric")
+        - LEGACY_METRICS.len();
+    assert!(values[process_count].is_some_and(|count| count >= 1.0));
+}
+
+#[test]
+fn failed_scrapes_are_saved_with_health_and_runtime_counters() {
+    let status = crate::runtime::RuntimeStatus {
+        state: crate::runtime::ProcessState::Running,
+        active_run_id: Some("run".into()),
+        active_preset_id: Some("preset".into()),
+        process_id: Some(123),
+        restart_count: 2,
+        last_exit_code: Some(137),
+        message: None,
+    };
+    let host_metric_count = SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6;
+    let values = sample_values(
+        None,
+        vec![None; host_metric_count],
+        &status,
+        false,
+        Duration::from_millis(125),
+        3,
+        2,
+    );
+    let metric = |name| {
+        let index = SELECTED_METRICS
+            .iter()
+            .position(|candidate| *candidate == name)
+            .expect("metric exists");
+        values[index]
+    };
+
+    assert!(values[..LEGACY_METRICS.len()].iter().all(Option::is_none));
+    assert_eq!(metric("process_restart_count"), Some(2.0));
+    assert_eq!(metric("process_last_exit_code"), Some(137.0));
+    assert_eq!(metric("llama_metrics_scrape_success"), Some(0.0));
+    assert_eq!(metric("llama_metrics_scrape_duration_ms"), Some(125.0));
+    assert_eq!(metric("llama_metrics_scrape_successes_total"), Some(3.0));
+    assert_eq!(metric("llama_metrics_scrape_failures_total"), Some(2.0));
+}
+
+#[test]
+fn parses_linux_process_counters_with_delimited_command_names() {
+    assert_eq!(
+        process_faults("42 (llama (server)) R 1 2 3 4 5 6 7 11 12 13"),
+        Some((7, 12))
+    );
+    assert_eq!(
+        proc_status_counter("Name:\tllama\nThreads:\t9\n", "Threads"),
+        Some(9)
+    );
+    assert_eq!(
+        proc_counter(Some("pswpin 23\npswpout 4\n"), "pswpin"),
+        Some(23)
+    );
+}
+
+#[test]
+fn migrates_legacy_logs_and_preserves_samples() {
+    let run_a = uuid::Uuid::new_v4().to_string();
+    let run_b = uuid::Uuid::new_v4().to_string();
+    let mut legacy = Vec::from(LEGACY_LOG_MAGIC.as_slice());
+    legacy.extend_from_slice(&(LEGACY_METRICS.len() as u32).to_le_bytes());
+    for name in LEGACY_METRICS {
+        legacy.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        legacy.extend_from_slice(name.as_bytes());
+    }
+
+    let mut previous_values = 0.0;
+    let mut previous_timestamp = 0;
+    for (slot, run_id, value) in [(0u32, &run_a, 10.0), (1, &run_b, 20.0), (0, &run_a, 30.0)] {
+        if (slot == 0 && previous_timestamp == 0) || (slot == 1 && previous_timestamp == 100) {
+            let mut start = vec![RECORD_RUN_START];
+            encode_varint(&mut start, u64::from(slot));
+            start.extend_from_slice(&run_uuid_bytes(run_id));
+            let name = if slot == 0 { "preset-a" } else { "preset-b" };
+            start.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            start.extend_from_slice(name.as_bytes());
+            legacy.extend_from_slice(&frame_record(&start));
+            previous_values = 0.0;
+        }
+        let timestamp = previous_timestamp + 100;
+        let mut payload = vec![RECORD_SAMPLE];
+        encode_zigzag(&mut payload, timestamp - previous_timestamp);
+        encode_varint(&mut payload, u64::from(slot));
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        encode_xor_value(&mut payload, previous_values, value);
+        legacy.extend_from_slice(&frame_record(&payload));
+        previous_values = value;
+        previous_timestamp = timestamp;
+    }
+
+    let migrated = migrate_old_log(&legacy).expect("migrate legacy log");
+    let (header_len, metric_count) = parse_header(&migrated).expect("parse migrated header");
+    assert_eq!(metric_count, SELECTED_METRICS.len());
+    let mut state = DecodeState::new(metric_count);
+    let outcome = decode_records(
+        &migrated[header_len..],
+        header_len as u64,
+        &mut state,
+        metric_count,
+        true,
+    );
+    assert_eq!(outcome.samples.len(), 3);
+    assert_eq!(outcome.samples[0].values[0], Some(10.0));
+    assert_eq!(outcome.samples[1].values[0], Some(20.0));
+    assert_eq!(outcome.samples[2].values[0], Some(30.0));
+    assert_eq!(outcome.samples[2].values[LEGACY_METRICS.len()], None);
+}
+
+#[test]
+fn migrates_previous_logs_with_host_metrics() {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut previous = Vec::from(PREVIOUS_LOG_MAGIC.as_slice());
+    previous.extend_from_slice(&(PREVIOUS_METRICS.len() as u32).to_le_bytes());
+    for name in PREVIOUS_METRICS {
+        previous.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        previous.extend_from_slice(name.as_bytes());
+    }
+
+    let mut start = vec![RECORD_RUN_START];
+    encode_varint(&mut start, 0);
+    start.extend_from_slice(&run_uuid_bytes(&run_id));
+    let preset_name = "preset";
+    start.extend_from_slice(&(preset_name.len() as u16).to_le_bytes());
+    start.extend_from_slice(preset_name.as_bytes());
+    previous.extend_from_slice(&frame_record(&start));
+
+    let mut payload = vec![RECORD_SAMPLE];
+    encode_zigzag(&mut payload, 500);
+    encode_varint(&mut payload, 0);
+    let mut validity = vec![0u8; PREVIOUS_METRICS.len().div_ceil(8)];
+    validity[0] = 1;
+    validity[14 / 8] |= 1 << (14 % 8);
+    validity[20 / 8] |= 1 << (20 % 8);
+    payload.extend_from_slice(&validity);
+    let mut previous_values = vec![0.0; PREVIOUS_METRICS.len()];
+    for (index, value) in [(0, 123.0), (14, 75.0), (20, 2.0)] {
+        encode_xor_value(&mut payload, previous_values[index], value);
+        previous_values[index] = value;
+    }
+    previous.extend_from_slice(&frame_record(&payload));
+
+    let migrated = migrate_old_log(&previous).expect("migrate previous log");
+    let (header_len, metric_count) = parse_header(&migrated).expect("parse migrated header");
+    let mut state = DecodeState::new(metric_count);
+    let outcome = decode_records(
+        &migrated[header_len..],
+        header_len as u64,
+        &mut state,
+        metric_count,
+        true,
+    );
+    assert_eq!(outcome.samples.len(), 1);
+    assert_eq!(outcome.samples[0].values[0], Some(123.0));
+    assert_eq!(outcome.samples[0].values[14], Some(75.0));
+    assert_eq!(outcome.samples[0].values[20], Some(2.0));
+    assert_eq!(outcome.samples[0].values[21], None);
 }
 
 #[test]
