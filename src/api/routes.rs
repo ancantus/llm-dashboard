@@ -897,7 +897,7 @@ fn Dashboard(
                     ] },
                     { title: 'CPU usage', unit: '%', series: [
                         { metric: 'system_cpu_usage_percent', label: 'System', color: '#c4f36a' },
-                        { metric: 'process_cpu_usage_percent', label: 'Model process', color: '#67c8b6' },
+                        { metric: 'process_cpu_usage_percent', label: 'Model processes', color: '#67c8b6' },
                     ] },
                     { title: 'Model memory', unit: 'GiB', series: [
                         { metric: 'process_memory_rss_bytes', label: 'Resident', color: '#c4f36a', scale: 1 / 1073741824 },
