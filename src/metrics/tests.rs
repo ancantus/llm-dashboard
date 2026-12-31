@@ -363,7 +363,9 @@ fn prune_deletes_files_at_retention_age() {
         "metrics-2026-01-03.idx",
         "metrics-2026-01-03.runs",
         "model-2026-01-03.log",
+        "model-2026-01-03-run-00000000-0000-0000-0000-000000000001.log",
         "model-2026-01-09.log",
+        "model-2026-01-09-run-00000000-0000-0000-0000-000000000002.log",
         "notes.txt",
         "metrics-bad.mlog",
     ] {
@@ -374,10 +376,18 @@ fn prune_deletes_files_at_retention_age() {
     assert!(dir.join("metrics-2026-01-10.mlog").exists());
     assert!(dir.join("metrics-2026-01-04.mlog").exists());
     assert!(dir.join("model-2026-01-09.log").exists());
+    assert!(
+        dir.join("model-2026-01-09-run-00000000-0000-0000-0000-000000000002.log")
+            .exists()
+    );
     assert!(!dir.join("metrics-2026-01-03.mlog").exists());
     assert!(!dir.join("metrics-2026-01-03.idx").exists());
     assert!(!dir.join("metrics-2026-01-03.runs").exists());
     assert!(!dir.join("model-2026-01-03.log").exists());
+    assert!(
+        !dir.join("model-2026-01-03-run-00000000-0000-0000-0000-000000000001.log")
+            .exists()
+    );
     assert!(dir.join("notes.txt").exists());
     assert!(dir.join("metrics-bad.mlog").exists());
     std::fs::remove_dir_all(&dir).expect("remove temp log dir");

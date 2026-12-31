@@ -254,7 +254,9 @@ impl RuntimeManager {
             && let Some(restored) = Self::restore_state(db_url, status.clone()).await
         {
             active = Some(restored.clone());
-            if let Err(e) = begin_start(&mut process, &mut pumps, &ctx, &restored, 0, None).await {
+            if let Err(e) =
+                begin_start(&mut process, &mut pumps, &ctx, &restored, 0, None, false).await
+            {
                 eprintln!("Failed to restore previous run: {e}");
                 set_status(&status, RuntimeStatus::failed(e)).await;
             }
@@ -283,6 +285,7 @@ impl RuntimeManager {
                                 &persisted,
                                 restart_attempts,
                                 last_exit_code,
+                                true,
                             )
                             .await
                             {
@@ -351,6 +354,7 @@ impl RuntimeManager {
                                         &persisted,
                                         restart_attempts,
                                         last_exit_code,
+                                        false,
                                     )
                                 .await
                                 {
@@ -518,21 +522,26 @@ async fn begin_start(
     persisted: &PersistedConfig,
     restart_count: u32,
     last_exit_code: Option<i32>,
+    clear_output: bool,
 ) -> Result<(), String> {
+    if let Some(mut old) = process.take() {
+        let _ = old.kill().await;
+        let _ = old.wait().await;
+    }
+    drain_pumps(pumps).await;
+    if clear_output {
+        ctx.output.lock().await.clear();
+    }
     set_status(
         &ctx.status,
         RuntimeStatus::starting(persisted.run_id.clone(), persisted.preset_id.clone())
             .with_process_history(restart_count, last_exit_code),
     )
     .await;
-    if let Some(mut old) = process.take() {
-        let _ = old.kill().await;
-        let _ = old.wait().await;
-    }
-    drain_pumps(pumps).await;
     ensure_service(&persisted.config).await?;
     let (child, child_pumps) = spawn_model(
         &persisted.config,
+        &persisted.run_id,
         ctx.log_writer.clone(),
         ctx.output.clone(),
         ctx.verbose,
@@ -619,6 +628,7 @@ async fn stop_service() {
 
 fn spawn_model(
     config: &PresetConfig,
+    run_id: &str,
     log_writer: Arc<Mutex<DailyTextLog>>,
     output: Arc<Mutex<OutputBuffer>>,
     verbose: bool,
@@ -672,6 +682,7 @@ fn spawn_model(
         pumps.push(spawn_log_pump(
             stdout,
             "stdout",
+            run_id.to_string(),
             log_writer.clone(),
             output.clone(),
             verbose,
@@ -679,7 +690,12 @@ fn spawn_model(
     }
     if let Some(stderr) = child.stderr.take() {
         pumps.push(spawn_log_pump(
-            stderr, "stderr", log_writer, output, verbose,
+            stderr,
+            "stderr",
+            run_id.to_string(),
+            log_writer,
+            output,
+            verbose,
         ));
     }
     Ok((child, pumps))
@@ -693,6 +709,7 @@ fn spawn_model(
 fn spawn_log_pump<R>(
     reader: R,
     stream: &'static str,
+    run_id: String,
     log_writer: Arc<Mutex<DailyTextLog>>,
     output: Arc<Mutex<OutputBuffer>>,
     verbose: bool,
@@ -710,12 +727,15 @@ where
             }
             let timestamp_ms = metrics::now_unix_ms();
             if !line.trim().is_empty() {
-                output.lock().await.push(stream, &line, timestamp_ms);
+                output
+                    .lock()
+                    .await
+                    .push(&run_id, stream, &line, timestamp_ms);
             }
             log_writer
                 .lock()
                 .await
-                .write_line(stream, &line, timestamp_ms)
+                .write_line(&run_id, stream, &line, timestamp_ms)
                 .await;
         }
     })
