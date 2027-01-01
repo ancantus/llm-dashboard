@@ -55,7 +55,9 @@ fn parses_selected_metrics_in_order() {
 
 #[test]
 fn system_sampler_produces_all_host_measurements() {
-    let values = SystemSampler::new().sample(Some(std::process::id()), "");
+    let mut sampler = SystemSampler::new();
+    let process_id = std::process::id();
+    let values = sampler.sample(Some(process_id), "");
     assert_eq!(
         values.len(),
         SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6
@@ -67,6 +69,12 @@ fn system_sampler_produces_all_host_measurements() {
         .expect("process count metric")
         - LEGACY_METRICS.len();
     assert!(values[process_count].is_some_and(|count| count >= 1.0));
+    assert!(
+        sampler
+            .system
+            .process(Pid::from_u32(process_id))
+            .is_some_and(|process| !process.cmd().is_empty())
+    );
 }
 
 #[test]
@@ -86,6 +94,18 @@ fn identifies_service_managed_model_server_by_alias() {
         &["--alias=test-model, other".into()],
         "test-model",
     ));
+    assert!(is_model_server(
+        "llama.exe",
+        &[
+            "C:\\models\\llama.exe".into(),
+            "serve".into(),
+            "--port".into(),
+            "5001".into(),
+            "--alias".into(),
+            "test-model".into(),
+        ],
+        "test-model",
+    ));
     assert!(!is_model_server(
         "llama-server.exe",
         &["--alias".into(), "other-model".into()],
@@ -93,7 +113,12 @@ fn identifies_service_managed_model_server_by_alias() {
     ));
     assert!(!is_model_server(
         "llama.exe",
-        &["--alias".into(), "test-model".into()],
+        &[
+            "C:\\models\\llama.exe".into(),
+            "chat".into(),
+            "--alias".into(),
+            "test-model".into(),
+        ],
         "test-model",
     ));
     assert!(!is_model_server(
