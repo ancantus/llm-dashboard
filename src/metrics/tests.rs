@@ -56,7 +56,9 @@ fn parses_selected_metrics_in_order() {
 
 #[test]
 fn system_sampler_produces_all_host_measurements() {
-    let (values, gpu_values) = SystemSampler::new().sample(Some(std::process::id()), "");
+    let mut sampler = SystemSampler::new();
+    let process_id = std::process::id();
+    let (values, gpu_values) = sampler.sample(Some(process_id), "");
     assert_eq!(
         values.len(),
         SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6 - GPU_METRICS.len()
@@ -71,20 +73,12 @@ fn system_sampler_produces_all_host_measurements() {
         .expect("process count metric")
         - LEGACY_METRICS.len();
     assert!(values[process_count].is_some_and(|count| count >= 1.0));
-}
-
-#[test]
-fn selected_metrics_end_with_gpu_metrics() {
-    let gpu_start = SELECTED_METRICS.len() - GPU_METRICS.len();
-    assert_eq!(&SELECTED_METRICS[gpu_start..], GPU_METRICS);
-    // Earlier log generations are prefixes, so migration by position
-    // keeps every old column aligned and the new GPU columns empty.
-    assert_eq!(
-        &SELECTED_METRICS[..PREVIOUS_METRICS.len()],
-        PREVIOUS_METRICS
+    assert!(
+        sampler
+            .system
+            .process(Pid::from_u32(process_id))
+            .is_some_and(|process| !process.cmd().is_empty())
     );
-    assert!(PREVIOUS_METRICS.starts_with(OLDER_METRICS));
-    assert!(OLDER_METRICS.starts_with(LEGACY_METRICS));
 }
 
 #[test]
@@ -104,6 +98,18 @@ fn identifies_service_managed_model_server_by_alias() {
         &["--alias=test-model, other".into()],
         "test-model",
     ));
+    assert!(is_model_server(
+        "llama.exe",
+        &[
+            "C:\\models\\llama.exe".into(),
+            "serve".into(),
+            "--port".into(),
+            "5001".into(),
+            "--alias".into(),
+            "test-model".into(),
+        ],
+        "test-model",
+    ));
     assert!(!is_model_server(
         "llama-server.exe",
         &["--alias".into(), "other-model".into()],
@@ -111,7 +117,12 @@ fn identifies_service_managed_model_server_by_alias() {
     ));
     assert!(!is_model_server(
         "llama.exe",
-        &["--alias".into(), "test-model".into()],
+        &[
+            "C:\\models\\llama.exe".into(),
+            "chat".into(),
+            "--alias".into(),
+            "test-model".into(),
+        ],
         "test-model",
     ));
     assert!(!is_model_server(
@@ -119,6 +130,20 @@ fn identifies_service_managed_model_server_by_alias() {
         &["--alias".into(), "test-model".into()],
         "",
     ));
+}
+
+#[test]
+fn selected_metrics_end_with_gpu_metrics() {
+    let gpu_start = SELECTED_METRICS.len() - GPU_METRICS.len();
+    assert_eq!(&SELECTED_METRICS[gpu_start..], GPU_METRICS);
+    // Earlier log generations are prefixes, so migration by position
+    // keeps every old column aligned and the new GPU columns empty.
+    assert_eq!(
+        &SELECTED_METRICS[..PREVIOUS_METRICS.len()],
+        PREVIOUS_METRICS
+    );
+    assert!(PREVIOUS_METRICS.starts_with(OLDER_METRICS));
+    assert!(OLDER_METRICS.starts_with(LEGACY_METRICS));
 }
 
 #[test]

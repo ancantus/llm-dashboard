@@ -6,7 +6,9 @@ use std::{
 };
 
 use serde::Serialize;
-use sysinfo::{Components, Disks, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{
+    Components, Disks, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -512,6 +514,7 @@ impl SystemSampler {
             ProcessRefreshKind::nothing()
                 .with_cpu()
                 .with_memory()
+                .with_cmd(UpdateKind::OnlyIfNotSet)
                 .with_disk_usage(),
         );
         self.disks.refresh(true);
@@ -687,9 +690,6 @@ impl SystemSampler {
         let mut family = std::collections::HashSet::from([root]);
         family.extend(processes.iter().filter_map(|(pid, process)| {
             let name = process.name().to_string_lossy();
-            if !is_llama_server(&name) {
-                return None;
-            }
             let command = process
                 .cmd()
                 .iter()
@@ -759,7 +759,7 @@ impl SystemSampler {
 }
 
 fn is_model_server(name: &str, command: &[String], model_alias: &str) -> bool {
-    if !is_llama_server(name) || model_alias.trim().is_empty() {
+    if model_alias.trim().is_empty() || !is_model_server_executable(name, command) {
         return false;
     }
 
@@ -777,13 +777,22 @@ fn is_model_server(name: &str, command: &[String], model_alias: &str) -> bool {
     })
 }
 
-fn is_llama_server(name: &str) -> bool {
+fn is_model_server_executable(name: &str, command: &[String]) -> bool {
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let stem = name
         .rsplit_once('.')
         .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
         .map_or(name, |(stem, _)| stem);
-    stem.eq_ignore_ascii_case("llama-server")
+    if stem.eq_ignore_ascii_case("llama-server") {
+        return true;
+    }
+    if !stem.eq_ignore_ascii_case("llama") {
+        return false;
+    }
+    command
+        .iter()
+        .skip(1)
+        .any(|argument| argument.eq_ignore_ascii_case("serve"))
 }
 
 #[derive(Default)]
