@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 use crate::{
     runtime::{ProcessState, RuntimeManager},
     storage::{SqlitePool, presets},
+    telemetry::GpuSampler,
 };
 
 /// Default scrape interval. The dashboard config can override it with `--metrics-interval`.
@@ -102,6 +103,19 @@ pub const SELECTED_METRICS: &[&str] = &[
     "llama_metrics_scrape_duration_ms",
     "llama_metrics_scrape_successes_total",
     "llama_metrics_scrape_failures_total",
+    "gpu_utilization_percent",
+    "gpu_memory_utilization_percent",
+    "gpu_memory_used_bytes",
+    "gpu_memory_total_bytes",
+    "gpu_memory_free_bytes",
+    "gpu_temperature_celsius",
+    "gpu_power_watts",
+    "gpu_clock_sm_mhz",
+    "gpu_clock_memory_mhz",
+    "gpu_fan_speed_percent",
+    "gpu_throttle_reasons",
+    "gpu_process_memory_used_bytes",
+    "gpu_compute_process_count",
 ];
 
 const LEGACY_METRICS: &[&str] = &[
@@ -121,7 +135,7 @@ const LEGACY_METRICS: &[&str] = &[
     "kv_preempted_tokens_total",
 ];
 
-const PREVIOUS_METRICS: &[&str] = &[
+const OLDER_METRICS: &[&str] = &[
     "prompt_tokens_total",
     "prompt_tokens_cached_total",
     "prompt_seconds_total",
@@ -144,6 +158,80 @@ const PREVIOUS_METRICS: &[&str] = &[
     "system_swap_used_bytes",
     "system_swap_total_bytes",
 ];
+
+/// Column list of the `LLMMET03` log generation, kept so day files from
+/// before GPU telemetry stay readable and migrate by prefix position.
+const PREVIOUS_METRICS: &[&str] = &[
+    "prompt_tokens_total",
+    "prompt_tokens_cached_total",
+    "prompt_seconds_total",
+    "tokens_predicted_total",
+    "tokens_predicted_seconds_total",
+    "prompt_tokens_seconds",
+    "predicted_tokens_seconds",
+    "requests_processing",
+    "requests_deferred",
+    "n_tokens_max",
+    "n_decode_total",
+    "n_busy_slots_per_decode",
+    "kv_preemptions_total",
+    "kv_preempted_tokens_total",
+    "system_cpu_usage_percent",
+    "system_memory_used_bytes",
+    "system_memory_total_bytes",
+    "system_disk_read_bytes",
+    "system_disk_written_bytes",
+    "system_swap_used_bytes",
+    "system_swap_total_bytes",
+    "system_memory_available_bytes",
+    "system_load_average_1m",
+    "system_load_average_5m",
+    "system_load_average_15m",
+    "system_cpu_logical_cores",
+    "system_cpu_max_core_usage_percent",
+    "system_cpu_max_frequency_mhz",
+    "system_cpu_min_frequency_mhz",
+    "system_cpu_max_temperature_celsius",
+    "system_disk_total_bytes",
+    "system_disk_available_bytes",
+    "system_disk_min_available_bytes",
+    "system_disk_read_latency_ms",
+    "system_disk_write_latency_ms",
+    "system_disk_io_queue_depth",
+    "system_disk_io_time_ms_total",
+    "system_swap_in_pages_total",
+    "system_swap_out_pages_total",
+    "system_major_page_faults_total",
+    "system_oom_kills_total",
+    "process_cgroup_oom_kills_total",
+    "system_memory_pressure_avg10_percent",
+    "system_io_pressure_avg10_percent",
+    "system_cpu_pressure_avg10_percent",
+    "system_network_received_bytes",
+    "system_network_transmitted_bytes",
+    "system_network_received_packets",
+    "system_network_transmitted_packets",
+    "system_network_receive_errors",
+    "system_network_transmit_errors",
+    "process_cpu_usage_percent",
+    "process_memory_rss_bytes",
+    "process_virtual_memory_bytes",
+    "process_disk_read_bytes",
+    "process_disk_written_bytes",
+    "process_uptime_seconds",
+    "process_thread_count",
+    "process_open_file_count",
+    "process_count",
+    "process_peak_rss_bytes",
+    "process_page_faults_total",
+    "process_major_page_faults_total",
+    "process_restart_count",
+    "process_last_exit_code",
+    "llama_metrics_scrape_success",
+    "llama_metrics_scrape_duration_ms",
+    "llama_metrics_scrape_successes_total",
+    "llama_metrics_scrape_failures_total",
+];
 // Append-only binary day log format.
 //
 // Each UTC day has three files beside the executable:
@@ -158,8 +246,9 @@ const PREVIOUS_METRICS: &[&str] = &[
 // CRC check and the writer truncates it on the next open.
 
 const LEGACY_LOG_MAGIC: &[u8; 8] = b"LLMMET01";
-const PREVIOUS_LOG_MAGIC: &[u8; 8] = b"LLMMET02";
-const LOG_MAGIC: &[u8; 8] = b"LLMMET03";
+const OLDER_LOG_MAGIC: &[u8; 8] = b"LLMMET02";
+const PREVIOUS_LOG_MAGIC: &[u8; 8] = b"LLMMET03";
+const LOG_MAGIC: &[u8; 8] = b"LLMMET04";
 const RECORD_RUN_START: u8 = 1;
 const RECORD_SAMPLE: u8 = 2;
 const CHECKPOINT_INTERVAL_SAMPLES: usize = 256;
@@ -387,6 +476,7 @@ struct SystemSampler {
     networks: Networks,
     previous_disk_counters: Option<DiskCounters>,
     peak_process_rss: u64,
+    gpu: GpuSampler,
 }
 
 impl SystemSampler {
@@ -400,6 +490,7 @@ impl SystemSampler {
             networks: Networks::new_with_refreshed_list(),
             previous_disk_counters: None,
             peak_process_rss: 0,
+            gpu: GpuSampler::new(),
         }
     }
 
@@ -407,7 +498,14 @@ impl SystemSampler {
         self.peak_process_rss = 0;
     }
 
-    fn sample(&mut self, process_id: Option<u32>, model_alias: &str) -> Vec<Option<f64>> {
+    /// Returns the system/process values followed by the GPU values.
+    /// They land on opposite sides of the scrape-health columns in
+    /// `SELECTED_METRICS`, so they travel as separate vectors.
+    fn sample(
+        &mut self,
+        process_id: Option<u32>,
+        model_alias: &str,
+    ) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.system.refresh_processes_specifics(
@@ -441,6 +539,8 @@ impl SystemSampler {
         let min_disk_available = self.disks.iter().map(|disk| disk.available_space()).min();
         let disk_io = self.disk_io_metrics();
         let process = self.process_metrics(process_id, model_alias);
+        let tracked_pids = (!process.pids.is_empty()).then_some(&process.pids);
+        let gpu_values = self.gpu.sample(tracked_pids).values();
         let load = system_load_average();
         let cpu_usage_max = self
             .system
@@ -497,57 +597,60 @@ impl SystemSampler {
             });
         let host_counters = read_host_counters();
 
-        vec![
-            Some(f64::from(self.system.global_cpu_usage())),
-            Some(self.system.used_memory() as f64),
-            Some(self.system.total_memory() as f64),
-            Some(disk_read_bytes as f64),
-            Some(disk_written_bytes as f64),
-            Some(self.system.used_swap() as f64),
-            Some(self.system.total_swap() as f64),
-            Some(self.system.available_memory() as f64),
-            load[0],
-            load[1],
-            load[2],
-            Some(self.system.cpus().len() as f64),
-            cpu_usage_max.map(f64::from),
-            cpu_frequency_max.map(|value| value as f64),
-            cpu_frequency_min.map(|value| value as f64),
-            temperature_max.map(f64::from),
-            Some(disk_total as f64),
-            Some(disk_available as f64),
-            min_disk_available.map(|value| value as f64),
-            disk_io[0],
-            disk_io[1],
-            disk_io[2],
-            disk_io[3],
-            host_counters.swap_in_pages.map(|value| value as f64),
-            host_counters.swap_out_pages.map(|value| value as f64),
-            host_counters.major_page_faults.map(|value| value as f64),
-            host_counters.oom_kills.map(|value| value as f64),
-            process.cgroup_oom_kills,
-            host_counters.memory_pressure,
-            host_counters.io_pressure,
-            host_counters.cpu_pressure,
-            Some(network_totals[0] as f64),
-            Some(network_totals[1] as f64),
-            Some(network_packets[0] as f64),
-            Some(network_packets[1] as f64),
-            Some(network_totals[2] as f64),
-            Some(network_totals[3] as f64),
-            process.cpu_usage,
-            process.rss_bytes,
-            process.virtual_memory_bytes,
-            process.disk_read_bytes,
-            process.disk_written_bytes,
-            process.uptime_seconds,
-            process.thread_count,
-            process.open_file_count,
-            process.process_count,
-            process.peak_rss_bytes,
-            process.page_faults,
-            process.major_page_faults,
-        ]
+        (
+            vec![
+                Some(f64::from(self.system.global_cpu_usage())),
+                Some(self.system.used_memory() as f64),
+                Some(self.system.total_memory() as f64),
+                Some(disk_read_bytes as f64),
+                Some(disk_written_bytes as f64),
+                Some(self.system.used_swap() as f64),
+                Some(self.system.total_swap() as f64),
+                Some(self.system.available_memory() as f64),
+                load[0],
+                load[1],
+                load[2],
+                Some(self.system.cpus().len() as f64),
+                cpu_usage_max.map(f64::from),
+                cpu_frequency_max.map(|value| value as f64),
+                cpu_frequency_min.map(|value| value as f64),
+                temperature_max.map(f64::from),
+                Some(disk_total as f64),
+                Some(disk_available as f64),
+                min_disk_available.map(|value| value as f64),
+                disk_io[0],
+                disk_io[1],
+                disk_io[2],
+                disk_io[3],
+                host_counters.swap_in_pages.map(|value| value as f64),
+                host_counters.swap_out_pages.map(|value| value as f64),
+                host_counters.major_page_faults.map(|value| value as f64),
+                host_counters.oom_kills.map(|value| value as f64),
+                process.cgroup_oom_kills,
+                host_counters.memory_pressure,
+                host_counters.io_pressure,
+                host_counters.cpu_pressure,
+                Some(network_totals[0] as f64),
+                Some(network_totals[1] as f64),
+                Some(network_packets[0] as f64),
+                Some(network_packets[1] as f64),
+                Some(network_totals[2] as f64),
+                Some(network_totals[3] as f64),
+                process.cpu_usage,
+                process.rss_bytes,
+                process.virtual_memory_bytes,
+                process.disk_read_bytes,
+                process.disk_written_bytes,
+                process.uptime_seconds,
+                process.thread_count,
+                process.open_file_count,
+                process.process_count,
+                process.peak_rss_bytes,
+                process.page_faults,
+                process.major_page_faults,
+            ],
+            gpu_values,
+        )
     }
 
     fn disk_io_metrics(&mut self) -> [Option<f64>; 4] {
@@ -636,6 +739,7 @@ impl SystemSampler {
             disk_written_bytes = disk_written_bytes.saturating_add(usage.written_bytes);
         }
         if root_found {
+            result.pids = family.iter().map(|pid| pid.as_u32()).collect();
             self.peak_process_rss = self.peak_process_rss.max(rss);
             result.cpu_usage = Some(cpu_usage);
             result.rss_bytes = Some(rss as f64);
@@ -693,6 +797,7 @@ fn is_model_server_executable(name: &str, command: &[String]) -> bool {
 
 #[derive(Default)]
 struct ProcessMetrics {
+    pids: std::collections::HashSet<u32>,
     cpu_usage: Option<f64>,
     rss_bytes: Option<f64>,
     virtual_memory_bytes: Option<f64>,
@@ -1025,7 +1130,7 @@ pub fn spawn_collector(
 
 fn sample_values(
     metrics_body: Option<&str>,
-    mut system_values: Vec<Option<f64>>,
+    sampled: (Vec<Option<f64>>, Vec<Option<f64>>),
     status: &crate::runtime::RuntimeStatus,
     scrape_success: bool,
     scrape_duration: Duration,
@@ -1035,6 +1140,7 @@ fn sample_values(
     let mut values = metrics_body
         .map(parse_metrics)
         .unwrap_or_else(|| vec![None; SELECTED_METRICS.len()]);
+    let (mut system_values, mut gpu_values) = sampled;
     values.truncate(LEGACY_METRICS.len());
     values.append(&mut system_values);
     values.extend([
@@ -1045,6 +1151,7 @@ fn sample_values(
         Some(scrape_successes as f64),
         Some(scrape_failures as f64),
     ]);
+    values.append(&mut gpu_values);
     debug_assert_eq!(values.len(), SELECTED_METRICS.len());
     values
 }
@@ -1200,6 +1307,8 @@ fn parse_header(bytes: &[u8]) -> Option<(usize, usize)> {
         SELECTED_METRICS
     } else if magic == PREVIOUS_LOG_MAGIC.as_slice() {
         PREVIOUS_METRICS
+    } else if magic == OLDER_LOG_MAGIC.as_slice() {
+        OLDER_METRICS
     } else if magic == LEGACY_LOG_MAGIC.as_slice() {
         LEGACY_METRICS
     } else {

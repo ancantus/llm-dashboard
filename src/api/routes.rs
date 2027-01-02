@@ -899,6 +899,31 @@ fn Dashboard(
                         { metric: 'system_cpu_usage_percent', label: 'System', color: '#c4f36a' },
                         { metric: 'process_cpu_usage_percent', label: 'Model processes', color: '#67c8b6' },
                     ] },
+                    { title: 'GPU usage', unit: '%', series: [
+                        { metric: 'gpu_utilization_percent', label: 'GPU', color: '#c4f36a' },
+                        { metric: 'gpu_memory_utilization_percent', label: 'GPU memory', color: '#f0a663' },
+                    ] },
+                    { title: 'VRAM', unit: 'GiB', series: [
+                        { metric: 'gpu_memory_used_bytes', label: 'Used', color: '#c4f36a', scale: 1 / 1073741824 },
+                        { metric: 'gpu_process_memory_used_bytes', label: 'Model processes', color: '#f0a663', scale: 1 / 1073741824 },
+                        { metric: 'gpu_memory_total_bytes', label: 'Total', color: '#67c8b6', scale: 1 / 1073741824 },
+                    ] },
+                    { title: 'GPU temperature', unit: '°C', series: [
+                        { metric: 'gpu_temperature_celsius', label: 'GPU', color: '#c4f36a' },
+                    ] },
+                    { title: 'GPU clocks', unit: 'MHz', series: [
+                        { metric: 'gpu_clock_sm_mhz', label: 'SM', color: '#c4f36a' },
+                        { metric: 'gpu_clock_memory_mhz', label: 'Memory', color: '#f0a663' },
+                    ] },
+                    { title: 'GPU power', unit: 'W', series: [
+                        { metric: 'gpu_power_watts', label: 'Draw', color: '#c4f36a' },
+                    ] },
+                    { title: 'GPU fan', unit: '%', series: [
+                        { metric: 'gpu_fan_speed_percent', label: 'Fan', color: '#c4f36a' },
+                    ] },
+                    { title: 'GPU throttle reasons', unit: 'flags', series: [
+                        { metric: 'gpu_throttle_reasons', label: 'Reasons', color: '#e06c73' },
+                    ] },
                     { title: 'Model memory', unit: 'GiB', series: [
                         { metric: 'process_memory_rss_bytes', label: 'Resident', color: '#c4f36a', scale: 1 / 1073741824 },
                         { metric: 'process_peak_rss_bytes', label: 'Peak resident', color: '#67c8b6', scale: 1 / 1073741824 },

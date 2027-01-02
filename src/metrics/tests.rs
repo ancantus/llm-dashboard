@@ -1,4 +1,5 @@
 use super::*;
+use crate::telemetry::GPU_METRICS;
 
 const SAMPLE_BODY: &str = "\
 # HELP llamacpp:prompt_tokens_total Total prompt tokens processed.
@@ -57,12 +58,15 @@ fn parses_selected_metrics_in_order() {
 fn system_sampler_produces_all_host_measurements() {
     let mut sampler = SystemSampler::new();
     let process_id = std::process::id();
-    let values = sampler.sample(Some(process_id), "");
+    let (values, gpu_values) = sampler.sample(Some(process_id), "");
     assert_eq!(
         values.len(),
-        SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6
+        SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6 - GPU_METRICS.len()
     );
+    assert_eq!(gpu_values.len(), GPU_METRICS.len());
     assert!(values.iter().flatten().all(|value| value.is_finite()));
+    assert!(gpu_values.iter().flatten().all(|value| value.is_finite()));
+    eprintln!("gpu values on this host: {gpu_values:?}");
     let process_count = SELECTED_METRICS
         .iter()
         .position(|name| *name == "process_count")
@@ -129,6 +133,20 @@ fn identifies_service_managed_model_server_by_alias() {
 }
 
 #[test]
+fn selected_metrics_end_with_gpu_metrics() {
+    let gpu_start = SELECTED_METRICS.len() - GPU_METRICS.len();
+    assert_eq!(&SELECTED_METRICS[gpu_start..], GPU_METRICS);
+    // Earlier log generations are prefixes, so migration by position
+    // keeps every old column aligned and the new GPU columns empty.
+    assert_eq!(
+        &SELECTED_METRICS[..PREVIOUS_METRICS.len()],
+        PREVIOUS_METRICS
+    );
+    assert!(PREVIOUS_METRICS.starts_with(OLDER_METRICS));
+    assert!(OLDER_METRICS.starts_with(LEGACY_METRICS));
+}
+
+#[test]
 fn failed_scrapes_are_saved_with_health_and_runtime_counters() {
     let status = crate::runtime::RuntimeStatus {
         state: crate::runtime::ProcessState::Running,
@@ -139,10 +157,10 @@ fn failed_scrapes_are_saved_with_health_and_runtime_counters() {
         last_exit_code: Some(137),
         message: None,
     };
-    let host_metric_count = SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6;
+    let host_metric_count = SELECTED_METRICS.len() - LEGACY_METRICS.len() - 6 - GPU_METRICS.len();
     let values = sample_values(
         None,
-        vec![None; host_metric_count],
+        (vec![None; host_metric_count], vec![None; GPU_METRICS.len()]),
         &status,
         false,
         Duration::from_millis(125),
@@ -164,6 +182,59 @@ fn failed_scrapes_are_saved_with_health_and_runtime_counters() {
     assert_eq!(metric("llama_metrics_scrape_duration_ms"), Some(125.0));
     assert_eq!(metric("llama_metrics_scrape_successes_total"), Some(3.0));
     assert_eq!(metric("llama_metrics_scrape_failures_total"), Some(2.0));
+    assert_eq!(metric("gpu_utilization_percent"), None);
+}
+
+#[test]
+fn migrates_older_v2_logs_with_host_metrics() {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut older = Vec::from(OLDER_LOG_MAGIC.as_slice());
+    older.extend_from_slice(&(OLDER_METRICS.len() as u32).to_le_bytes());
+    for name in OLDER_METRICS {
+        older.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        older.extend_from_slice(name.as_bytes());
+    }
+
+    let mut start = vec![RECORD_RUN_START];
+    encode_varint(&mut start, 0);
+    start.extend_from_slice(&run_uuid_bytes(&run_id));
+    start.extend_from_slice(&(6u16).to_le_bytes());
+    start.extend_from_slice(b"preset");
+    older.extend_from_slice(&frame_record(&start));
+
+    let mut payload = vec![RECORD_SAMPLE];
+    encode_zigzag(&mut payload, 500);
+    encode_varint(&mut payload, 0);
+    let mut validity = vec![0u8; OLDER_METRICS.len().div_ceil(8)];
+    validity[0] = 1;
+    validity[14 / 8] |= 1 << (14 % 8);
+    payload.extend_from_slice(&validity);
+    let mut previous_values = vec![0.0; OLDER_METRICS.len()];
+    for (index, value) in [(0, 123.0), (14, 75.0)] {
+        encode_xor_value(&mut payload, previous_values[index], value);
+        previous_values[index] = value;
+    }
+    older.extend_from_slice(&frame_record(&payload));
+
+    let migrated = migrate_old_log(&older).expect("migrate v2 log");
+    let (header_len, metric_count) = parse_header(&migrated).expect("parse migrated header");
+    assert_eq!(metric_count, SELECTED_METRICS.len());
+    let mut state = DecodeState::new(metric_count);
+    let outcome = decode_records(
+        &migrated[header_len..],
+        header_len as u64,
+        &mut state,
+        metric_count,
+        true,
+    );
+    assert_eq!(outcome.samples.len(), 1);
+    assert_eq!(outcome.samples[0].values[0], Some(123.0));
+    assert_eq!(outcome.samples[0].values[14], Some(75.0));
+    let gpu_index = SELECTED_METRICS
+        .iter()
+        .position(|name| *name == "gpu_utilization_percent")
+        .expect("gpu metric");
+    assert_eq!(outcome.samples[0].values[gpu_index], None);
 }
 
 #[test]
