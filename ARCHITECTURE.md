@@ -51,7 +51,7 @@ The collector scrapes only the metric names listed in `REQUIREMENTS.md` at the c
 
 ### Host telemetry
 
-A common telemetry interface returns supported readings and availability every five seconds. The first implementation targets Windows CPU, memory, disk, and NVIDIA GPU and VRAM data. Other platforms can add adapters without changing process control.
+A common telemetry interface returns supported readings and availability every five seconds. The first implementation targets Windows CPU, memory, and disk data, and NVIDIA GPU and VRAM data through NVML loaded at runtime (first NVIDIA device only; unsupported readings stay unavailable). Other platforms can add adapters without changing process control.
 
 ### Storage
 
